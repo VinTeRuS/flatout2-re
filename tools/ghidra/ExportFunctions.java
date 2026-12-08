@@ -1,6 +1,6 @@
 // Export every function as CSV: entry,size,is_thunk,namespace,name,referenced_source_strings
 // Usage (headless): -postScript ExportFunctions.java <out.csv>
-// @category swbf2-re
+// @category flatout2-re
 
 import java.io.PrintWriter;
 import java.util.TreeSet;

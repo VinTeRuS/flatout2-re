@@ -1,6 +1,6 @@
 // Decompile selected functions to one .c file each, plus callers/callees for context.
 // Usage (headless): -postScript DecompileFunctions.java <out_dir> <addr> [<addr> ...]
-// @category swbf2-re
+// @category flatout2-re
 
 import java.io.File;
 import java.io.PrintWriter;
