@@ -63,7 +63,7 @@ public class TouchControls extends View implements SensorEventListener {
     static final int K_LEFT = KeyEvent.KEYCODE_DPAD_LEFT, K_RIGHT = KeyEvent.KEYCODE_DPAD_RIGHT,
             K_GAS = KeyEvent.KEYCODE_DPAD_UP, K_BRAKE = KeyEvent.KEYCODE_DPAD_DOWN,
             K_HANDBRAKE = KeyEvent.KEYCODE_SPACE, K_NITRO = KeyEvent.KEYCODE_CTRL_LEFT,
-            K_RESET = KeyEvent.KEYCODE_R, K_LOOK = KeyEvent.KEYCODE_Z, K_CAM = KeyEvent.KEYCODE_C,
+            K_RESET = KeyEvent.KEYCODE_R, K_LOOK = KeyEvent.KEYCODE_PAGE_DOWN, K_CAM = KeyEvent.KEYCODE_C,
             K_PAUSE = KeyEvent.KEYCODE_ESCAPE, K_OK = KeyEvent.KEYCODE_ENTER;
 
     private static final int ALWAYS = 0, GAME_ONLY = 1, MENU_ONLY = 2;
