@@ -28,6 +28,7 @@ void PageFree(uint32_t addr);
 int GuestRegionInfo(uint32_t addr, uint32_t* start, uint32_t* end);  // 1 allocated, 0 free, 2 other
 // Byte-granular heap (malloc, HeapAlloc, operator new of the host-side shims).
 uint32_t HeapAlloc(uint32_t size);
+extern uint32_t g_real_d3dx_create_effect;  // guest D3DXCreateEffect (loader.cpp binds the wrapper)
 std::string ArenaBlocks();
 void HeapFree(uint32_t addr);
 uint32_t HeapSize(uint32_t addr);

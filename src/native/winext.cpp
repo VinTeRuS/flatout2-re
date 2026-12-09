@@ -310,9 +310,27 @@ F(WriteConsoleW) { Return(c, 0, 5); }
 // ---------------------------------------------------------------- user32 / gdi32
 F(FindWindowA) { Return(c, 0, 2); }
 F(GetDlgItem) { Return(c, 0, 2); }
-F(EndDialog) { Return(c, 1, 2); }
+// Modal dialogs (FlatOut 2's first-run setup, which writes Savegame/device.cfg) run headless: the dialog procedure gets
+// WM_INITDIALOG (it fills in its defaults) and then IDOK, as if the player confirmed them.
+static uint32_t g_dlg_result;
+static bool g_dlg_ended;
+F(EndDialog) {
+    g_dlg_result = Arg(c, 1);
+    g_dlg_ended = true;
+    Return(c, 1, 2);
+}
 F(SetWindowTextA) { Return(c, 1, 2); }
-F(DialogBoxParamA) { Return(c, 0, 5); }
+F(DialogBoxParamA) {
+    const uint32_t hdlg = 0xd1a0, proc = Arg(c, 3), lparam = Arg(c, 4);
+    g_dlg_ended = false;
+    g_dlg_result = 1;  // IDOK
+    if (proc) {
+        GuestCall(proc, {hdlg, 0x0110u /* WM_INITDIALOG */, 0, lparam});
+        if (!g_dlg_ended) GuestCall(proc, {hdlg, 0x0111u /* WM_COMMAND */, 1 /* IDOK */, 0});
+    }
+    Log("DialogBoxParamA(template %08x): auto-confirmed, result %u", Arg(c, 1), g_dlg_result);
+    Return(c, g_dlg_result, 5);
+}
 F(GetFocus) { Return(c, HostWindow(), 0); }
 F(DestroyMenu) { Return(c, 1, 1); }
 F(DrawTextA) { Return(c, 0, 5); }

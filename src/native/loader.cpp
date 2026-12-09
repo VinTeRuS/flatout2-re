@@ -11,6 +11,8 @@
 
 namespace native {
 
+uint32_t g_real_d3dx_create_effect = 0;
+
 namespace {
 
 #pragma pack(push, 1)
@@ -149,6 +151,11 @@ bool LoadImage(const char* path, LoadedImage* out, uint32_t load_base) {
                 name = Str(base + entry + 2);
             }
             uint32_t target = ExtraDllImport(dll.c_str(), name);
+            // D3DXCreateEffect goes through a host wrapper that logs failures with the compiler's error text.
+            if (target && dll == "d3dx9_30.dll" && !strcmp(name, "D3DXCreateEffect")) {
+                g_real_d3dx_create_effect = target;
+                target = ImportThunk("fo2.hooks", "D3DXCreateEffect");
+            }
             W32(base + d->iat + 4 * k, target ? target : ImportThunk(dll.c_str(), name));
             ++count;
         }

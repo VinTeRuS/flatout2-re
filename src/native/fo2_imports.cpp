@@ -2,6 +2,7 @@
 // (FMOD falls back to DirectSound, see dsound.cpp), resources, GDI text, event-based Winsock calls, and a few CRT
 // functions. Failure codes are the ones a machine without the feature returns, so the game runs on.
 #include <cctype>
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <cwctype>
@@ -19,6 +20,49 @@ void Ret(Ctx* c) { Return(c, V, N); }
 constexpr uint32_t kNoDriver = 6;              // MMSYSERR_NODRIVER
 constexpr uint32_t kSockErr = 0xffffffffu;     // SOCKET_ERROR / INVALID_SOCKET
 constexpr uint32_t kFakeWsaEvent = 0x7e570000u;
+
+// ---- d3d9: shader validator ----
+// d3dx9's effect compiler asks d3d9.dll for Direct3DShaderValidatorCreate9 and runs every shader through it; like Wine,
+// the validator accepts everything (DXVK checks shaders itself). Object: [0] guest vtable of six thunks.
+void sv_QueryInterface(Ctx* c) { Return(c, 0x80004002u, 3); }  // E_NOINTERFACE
+void sv_Ref(Ctx* c) { Return(c, 1, 1); }
+void sv_Begin(Ctx* c) { Return(c, 0, 4); }
+void sv_Instruction(Ctx* c) { Return(c, 0, 5); }
+void sv_End(Ctx* c) { Return(c, 0, 1); }
+void d_Direct3DShaderValidatorCreate9(Ctx* c) {
+    static uint32_t obj = 0;
+    if (!obj) {
+        static const char* kNames[] = {"QueryInterface", "AddRef", "Release", "Begin", "Instruction", "End"};
+        uint32_t vt = HeapAlloc(4 * 6);
+        for (uint32_t k = 0; k < 6; ++k) W32(vt + 4 * k, ImportThunk("d3d9.validator", kNames[k]));
+        obj = HeapAlloc(16);
+        W32(obj, vt);
+    }
+    Return(c, obj, 0);
+}
+
+// ---- d3dx9: D3DXCreateEffect wrapper (bound by the loader) ----
+// (device, data, size, defines, include, flags, pool, effect**, errors**): on failure logs the HRESULT and the error
+// buffer's text, so effect compile problems show in the log instead of only the game's "Failed to create effect".
+void h_D3DXCreateEffect(Ctx* c) {
+    uint32_t errs_out = Arg(c, 8), own = 0;
+    if (!errs_out) errs_out = own = HeapAlloc(4);
+    W32(errs_out, 0);
+    uint32_t hr = GuestCall(g_real_d3dx_create_effect, {Arg(c, 0), Arg(c, 1), Arg(c, 2), Arg(c, 3), Arg(c, 4),
+                                                       Arg(c, 5), Arg(c, 6), Arg(c, 7), errs_out});
+    if (hr) {
+        uint32_t buf = R32(errs_out);
+        const char* text = "";
+        if (buf) text = Str(GuestCall(R32(R32(buf) + 12), {buf}));  // ID3DXBuffer::GetBufferPointer
+        Log("D3DXCreateEffect(%u bytes) -> %08x: %.600s", Arg(c, 2), hr, text);
+        if (FILE* f = fopen("failed_effect.fx", "wb")) {  // the source, next to the log
+            fwrite(Str(Arg(c, 1)), 1, Arg(c, 2), f);
+            fclose(f);
+        }
+    }
+    if (own) W32(own, 0);  // shortcut: the error buffer leaks when the game did not ask for it (only on failures)
+    Return(c, hr, 9);
+}
 
 // ---- kernel32 ----
 void k_GetTempPathA(Ctx* c) {
@@ -140,6 +184,11 @@ const ImportDef kFo2[] = {
     {"ws2_32.dll", "WSASendTo", Ret<9, kSockErr>}, {"ws2_32.dll", "WSAStringToAddressA", Ret<5, kSockErr>},
     {"ws2_32.dll", "WSAAsyncGetHostByName", Ret<5, 0>}, {"ws2_32.dll", "WSACancelAsyncRequest", Ret<1, kSockErr>},
     {"ws2_32.dll", "#103", Ret<5, 0>}, {"ws2_32.dll", "#108", Ret<1, kSockErr>},
+    {"d3d9.dll", "Direct3DShaderValidatorCreate9", d_Direct3DShaderValidatorCreate9},
+    {"fo2.hooks", "D3DXCreateEffect", h_D3DXCreateEffect},
+    {"d3d9.validator", "QueryInterface", sv_QueryInterface}, {"d3d9.validator", "AddRef", sv_Ref},
+    {"d3d9.validator", "Release", sv_Ref}, {"d3d9.validator", "Begin", sv_Begin},
+    {"d3d9.validator", "Instruction", sv_Instruction}, {"d3d9.validator", "End", sv_End},
     // CRT
     M(calloc), M(_strdup), M(wcslen), M(wcstombs), M(iswalpha), M(iswdigit), M(iswpunct), M(_CIexp), M(_fpclass),
     M(_clearfp), M(_strtime), M(_strdate), M(_tempnam), M(_setjmp3), M(longjmp), M(__CxxFrameHandler),
