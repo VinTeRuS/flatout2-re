@@ -367,6 +367,11 @@ U(CreateWindowExW) {
     Return(c, r, 12);
 }
 // PeekMessage(MSG*, hwnd, min, max, remove): MSG = hwnd, message, wParam, lParam, time, pt.
+// WH_KEYBOARD thread hook (SetWindowsHookExA type 2): FlatOut 2 reads the keyboard only through it. Windows calls it
+// with HC_ACTION when GetMessage/PeekMessage(PM_REMOVE) takes a key message off the queue; nonzero drops the message.
+static uint32_t g_kb_hook;
+static bool IsKeyMessage(uint32_t m) { return m == 0x100 || m == 0x101 || m == 0x104 || m == 0x105; }
+
 void PeekCommon(Ctx* c) {
     PumpSdl();
     ++g_peeks;
@@ -375,9 +380,20 @@ void PeekCommon(Ctx* c) {
             (unsigned long long)g_peek_hits, g_timers.size(), g_queue.size());
     uint32_t out = Arg(c, 0), filter_lo = Arg(c, 2), filter_hi = Arg(c, 3);
     bool remove = (Arg(c, 4) & 1) != 0;
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(g_mutex);
+again:
     for (auto it = g_queue.begin(); it != g_queue.end(); ++it) {
         if ((filter_lo || filter_hi) && (it->message < filter_lo || it->message > filter_hi)) continue;
+        if (g_kb_hook && remove && IsKeyMessage(it->message)) {
+            const auto m = *it;
+            g_queue.erase(it);
+            lock.unlock();
+            const bool eaten = GuestCall(g_kb_hook, {0, m.wparam, m.lparam}) != 0;  // HC_ACTION
+            lock.lock();
+            if (eaten) goto again;
+            g_queue.push_front(m);
+            it = g_queue.begin();
+        }
         W32(out, it->hwnd);
         W32(out + 4, it->message);
         W32(out + 8, it->wparam);
@@ -620,8 +636,15 @@ U(GetUserObjectInformationW) {
     if (Arg(c, 4)) W32(Arg(c, 4), 12);
     Return(c, 1, 5);
 }
-U(SetWindowsHookExA) { Return(c, 0x00080000u, 4); }
-U(UnhookWindowsHookEx) { Return(c, 1, 1); }
+U(SetWindowsHookExA) {
+    if (Arg(c, 0) == 2) g_kb_hook = Arg(c, 1);  // WH_KEYBOARD
+    Log("SetWindowsHookExA(type %u, proc %08x)", Arg(c, 0), Arg(c, 1));
+    Return(c, 0x00080000u + Arg(c, 0), 4);
+}
+U(UnhookWindowsHookEx) {
+    if (Arg(c, 0) == 0x00080002u) g_kb_hook = 0;
+    Return(c, 1, 1);
+}
 U(CallNextHookEx) { Return(c, 0, 4); }
 U(MessageBoxW) {
     Log("MessageBox [%s]: %s", WideToUtf8(Arg(c, 2)).c_str(), WideToUtf8(Arg(c, 1)).c_str());
