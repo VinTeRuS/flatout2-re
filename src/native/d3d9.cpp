@@ -1014,7 +1014,11 @@ extern "C" JNIEXPORT jint JNICALL Java_com_flatout2re_game_TouchControls_nativeM
     }
     return jint(resident * (sysconf(_SC_PAGESIZE) / 1024) / 1024);
 }
-extern "C" JNIEXPORT void JNICALL Java_com_flatout2re_game_TouchControls_nativeSetFpsLimit(JNIEnv*, jclass, jint) {}
+// fps_limit as the settings panel changes it (-1: not set yet, read from fo2re.ini on the first frame)
+static std::atomic<int> g_fps_limit{-1};
+extern "C" JNIEXPORT void JNICALL Java_com_flatout2re_game_TouchControls_nativeSetFpsLimit(JNIEnv*, jclass, jint fps) {
+    g_fps_limit.store(fps < 0 ? 0 : fps, std::memory_order_relaxed);
+}
 extern "C" JNIEXPORT void JNICALL Java_com_flatout2re_game_GameSurface_nativeSurfaceGone(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(g_present_mutex);
     g_surface_gone = true;
@@ -1191,7 +1195,12 @@ M(IDirect3DDevice9, Present) {
     // fps_limit (fo2re.ini, the settings panel's presets): frames are paced to at most that rate, which keeps a
     // phone cooler (and its clocks up longer) when the game would otherwise run unevenly above it.
     {
-        static const int limit = SettingInt("fps_limit", 0);
+        int limit = g_fps_limit.load(std::memory_order_relaxed);
+        if (limit < 0) {
+            int expected = -1;
+            g_fps_limit.compare_exchange_strong(expected, SettingInt("fps_limit", 0));
+            limit = g_fps_limit.load(std::memory_order_relaxed);
+        }
         static auto next = std::chrono::steady_clock::now();
         if (limit > 0) {
             auto now = std::chrono::steady_clock::now();

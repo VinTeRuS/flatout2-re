@@ -851,6 +851,8 @@ void ClientSize(int* w, int* h) {
 // Where the frame goes in the window: the whole window, or a centred area of the frame's aspect ratio when the window
 // is wider (render_max_aspect). False: the whole window.
 bool PresentRect(int* x, int* y, int* w, int* h) {
+    static const bool fill = SettingInt("screen_fill", 0) != 0;  // "Экран: Растянуть": the frame over the whole window
+    if (fill) return false;
     if (g_window_w <= 0 || g_window_h <= 0 || g_width <= 0 || g_height <= 0) return false;
     if (std::abs(g_window_w * g_height - g_window_h * g_width) * 100 < g_window_h * g_width) return false;  // <1% off
     if (g_window_w * g_height > g_window_h * g_width) {  // wider window: bars left and right

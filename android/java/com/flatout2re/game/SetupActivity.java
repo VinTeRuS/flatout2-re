@@ -68,6 +68,7 @@ public class SetupActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        RoomLink.initLang(this);
         check();  // also after coming back from the permission screen
     }
 
@@ -144,7 +145,9 @@ public class SetupActivity extends Activity {
         } catch (ErrnoException ignored) {
             // the native side falls back to the app folder
         }
-        File driver = installCustomDriver();
+        // "GPU-драйвер: Встроенный" ignores a driver in files/driver/ without deleting it
+        boolean own = getSharedPreferences("controls", MODE_PRIVATE).getInt("gpu_driver", 1) != 0;
+        File driver = own ? installCustomDriver() : null;
         try {
             if (driver == null) Os.unsetenv("FO2RE_CUSTOM_DRIVER");
             else Os.setenv("FO2RE_CUSTOM_DRIVER", driver.getAbsolutePath(), true);

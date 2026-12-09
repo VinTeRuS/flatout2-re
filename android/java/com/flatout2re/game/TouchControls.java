@@ -182,10 +182,19 @@ public class TouchControls extends View implements SensorEventListener {
         }
     }
 
+    // Order matters: the S_* indices below name the ones the controls read.
     private final Setting[] settings = {
         new Setting(RoomLink.tr("Resolution", "Разрешение"), "render_height", new String[] {"540p", "720p", "900p", "1080p"},
                 new int[] {540, 720, 900, 1080}, true),
-        new Setting(RoomLink.tr("FPS limit", "Лимит FPS"), "fps_limit", new String[] {"30", "60"}, new int[] {30, 60}, true),
+        new Setting(RoomLink.tr("Textures", "Текстуры"), "texture_skip_mips", new String[] {RoomLink.tr("Full", "Полные"),
+                RoomLink.tr("Medium", "Средние"), RoomLink.tr("Low", "Низкие")}, new int[] {0, 1, 2}, true),
+        new Setting(RoomLink.tr("FPS limit", "Лимит FPS"), "fps_limit", new String[] {RoomLink.tr("None", "Нет"), "30", "45", "60"},
+                new int[] {0, 30, 45, 60}, true),
+        new Setting(RoomLink.tr("Battery saver", "Экономия батареи"), "battery_saver", new String[] {RoomLink.tr("Off", "Выкл"), RoomLink.tr("On", "Вкл")}, new int[] {0, 1}, true),
+        new Setting(RoomLink.tr("Screen", "Экран"), "screen_fill", new String[] {"16:9", RoomLink.tr("Stretch", "Растянуть")},
+                new int[] {0, 1}, true),
+        new Setting(RoomLink.tr("GPU driver", "GPU-драйвер"), "gpu_driver", new String[] {RoomLink.tr("Built-in", "Встроенный"),
+                RoomLink.tr("Own", "Свой")}, new int[] {0, 1}, false),
         new Setting(RoomLink.tr("Steering", "Руль"), "ui_tilt", new String[] {RoomLink.tr("Buttons", "Кнопки"), RoomLink.tr("Tilt", "Наклон")}, new int[] {0, 1}, false),
         new Setting(RoomLink.tr("Opacity", "Прозрачность"), "ui_alpha", new String[] {"30%", "45%", "60%", "80%", "100%"},
                 new int[] {30, 45, 60, 80, 100}, false),
@@ -193,8 +202,11 @@ public class TouchControls extends View implements SensorEventListener {
                 new int[] {80, 100, 120, 140}, false),
         new Setting(RoomLink.tr("Vibration", "Вибрация"), "ui_vibrate", new String[] {RoomLink.tr("Off", "Выкл"), RoomLink.tr("On", "Вкл")}, new int[] {0, 1}, false),
         new Setting(RoomLink.tr("Show FPS", "Показывать FPS"), "ui_fps", new String[] {RoomLink.tr("Off", "Выкл"), RoomLink.tr("On", "Вкл")}, new int[] {0, 1}, false),
+        new Setting(RoomLink.tr("Language", "Язык"), "ui_lang", new String[] {"Русский", "English"}, new int[] {0, 1}, false),
     };
-    private static final int[] DEFAULTS = {1, 1, 0, 3, 1, 1, 0};
+    private static final int S_FILL = 4, S_TILT = 6, S_OPACITY = 7, S_SCALE = 8, S_VIBRATE = 9, S_FPS = 10, S_LANG = 11;
+    // -1: from the phone's language (ui_lang)
+    private static final int[] DEFAULTS = {1, 2, 0, 0, 0, 1, 0, 3, 1, 1, 0, -1};
     private boolean panelOpen = false, restartNeeded = false;
     private final RectF panel = new RectF(), restartRect = new RectF(), closeRect = new RectF(),
             layoutRect = new RectF();
@@ -239,7 +251,7 @@ public class TouchControls extends View implements SensorEventListener {
         prefs = context.getSharedPreferences("controls", Context.MODE_PRIVATE);
         for (int i = 0; i < settings.length; i++) {
             Setting s = settings[i];
-            s.index = Math.max(0, Math.min(s.values.length - 1, prefs.getInt(s.key, DEFAULTS[i])));
+            s.index = Math.max(0, Math.min(s.values.length - 1, prefs.getInt(s.key, DEFAULTS[i] >= 0 ? DEFAULTS[i] : RoomLink.ru() ? 0 : 1)));
         }
         for (Button b : buttons) {
             if (!b.repeat) continue;
@@ -351,11 +363,11 @@ public class TouchControls extends View implements SensorEventListener {
 
     private void applyUiSettings() {
         cache.clear();
-        opacity = settings[3].value() / 100f;
-        scale = settings[4].value() / 100f;
-        vibrate = settings[5].value() != 0;
-        showFps = settings[6].value() != 0;
-        tilt = settings[2].value() != 0;
+        opacity = settings[S_OPACITY].value() / 100f;
+        scale = settings[S_SCALE].value() / 100f;
+        vibrate = settings[S_VIBRATE].value() != 0;
+        showFps = settings[S_FPS].value() != 0;
+        tilt = settings[S_TILT].value() != 0;
         layoutButtons(getWidth(), getHeight());
         if (isAttachedToWindow()) updateTiltListener();
     }
@@ -399,7 +411,7 @@ public class TouchControls extends View implements SensorEventListener {
     private void layoutButtons(int w, int h) {
         final float u = density * scale;
         // the black bars beside the game's 16:9 picture; no bars (or narrow ones): a column hugging the edge
-        final float bar = Math.max(0, (w - Math.min(w, h * 16f / 9f)) / 2);
+        final float bar = settings[S_FILL].value() != 0 ? 0 : Math.max(0, (w - Math.min(w, h * 16f / 9f)) / 2);
         for (Button b : buttons) {
             b.r = b.sizeDp * u * b.size;
             if (b.customX >= 0) {
@@ -666,7 +678,7 @@ public class TouchControls extends View implements SensorEventListener {
             prefs.edit().putInt(s.key, s.index).apply();
             buzz();
             if (s.key.equals("fps_limit")) nativeSetFpsLimit(s.value());  // applies right away
-            else if (s.engine) restartNeeded = true;
+            else if (s.engine || s.key.equals("ui_lang") || s.key.equals("gpu_driver")) restartNeeded = true;
             if (s.engine) writeEngineSettings();
             applyUiSettings();
             return;

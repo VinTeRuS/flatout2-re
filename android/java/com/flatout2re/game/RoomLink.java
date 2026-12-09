@@ -24,9 +24,21 @@ final class RoomLink {
         }
     }
 
-    /** English or Russian text by the system language. */
+    // the settings panel's "Язык" (0 Russian, 1 English); -1: the phone's language
+    private static int lang = -1;
+
+    /** Reads the language choice; call before building any UI text. */
+    static void initLang(android.content.Context ctx) {
+        lang = ctx.getSharedPreferences("controls", android.content.Context.MODE_PRIVATE).getInt("ui_lang", -1);
+    }
+
+    static boolean ru() {
+        return lang < 0 ? Locale.getDefault().getLanguage().equals("ru") : lang == 0;
+    }
+
+    /** English or Russian text by the chosen (else the system) language. */
     static String tr(String en, String ru) {
-        return Locale.getDefault().getLanguage().equals("ru") ? ru : en;
+        return ru() ? ru : en;
     }
 
     /** The room code in a text (a link or a bare code in any case / spacing), as XXXX-XXXX; else null. */
