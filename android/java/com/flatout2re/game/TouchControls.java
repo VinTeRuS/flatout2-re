@@ -747,30 +747,41 @@ public class TouchControls extends View implements SensorEventListener {
         c.drawBitmap(bmp, b.cx - bmp.getWidth() / 2f, b.cy - bmp.getHeight() / 2f, blit);
     }
 
-    /** Black hexagon with a glowing hazard-yellow rim and an inner ring; orange when pressed. */
+    /** An octagon "bolt": a solid hazard-yellow ring with notches around a dark core; orange when pressed. */
     private void paintButton(Canvas c, Button b, float bx, float by, boolean down) {
-        hexagon(bx, by, b.r);
+        final int ring = down ? ORANGE : ACCENT;
         fill.setStyle(Paint.Style.FILL);
-        fill.setColor(alpha(down ? 0xf0f7941d : 0xc8000000, 1f));
+        octagon(bx, by, b.r);
+        fill.setColor(alpha(ring, 0.92f));
         c.drawPath(path, fill);
-        glow.setStrokeWidth(7 * density);
-        glow.setColor(alpha(down ? ORANGE : ACCENT, down ? 1f : 0.6f));
-        c.drawPath(path, glow);
-        edge.setStrokeWidth(3.2f * density);
-        edge.setColor(alpha(down ? 0xffffffff : ACCENT, 1f));
-        c.drawPath(path, edge);
-        hexagon(bx, by, b.r * 0.80f);
-        edge.setStrokeWidth(1.2f * density);
-        edge.setColor(alpha(down ? 0xffffe8c0 : ACCENT_DIM, 1f));
-        c.drawPath(path, edge);
+        octagon(bx, by, b.r * 0.84f);
+        fill.setColor(alpha(down ? 0xeb281400 : 0xe10e0e0e, 1f));
+        c.drawPath(path, fill);
+        edge.setStrokeWidth(1.6f * density);
+        edge.setColor(alpha(0xff0e0e0e, 1f));
+        for (int i = 0; i < 8; i++) {  // notches across the ring
+            float cs = (float) Math.cos(Math.PI / 4 * i), sn = (float) Math.sin(Math.PI / 4 * i);
+            c.drawLine(bx + cs * b.r * 0.84f, by + sn * b.r * 0.84f, bx + cs * b.r * 0.97f, by + sn * b.r * 0.97f, edge);
+        }
         if (b.arrow != NO_ARROW) {
-            fill.setColor(alpha(down ? 0xffffffff : ACCENT, 1f));
-            drawArrow(c, bx, by, b.r * 0.42f, b.arrow);
+            fill.setColor(alpha(ring, 1f));
+            drawArrow(c, bx, by, b.r * 0.40f, b.arrow);
             return;
         }
-        text.setTextSize(Math.min(22 * density, b.r * (b.label.length() > 4 ? 0.36f : 0.46f)));
-        text.setColor(alpha(0xffffffff, 1f));
+        text.setTextSize(b.r * (b.label.length() > 3 ? 0.30f : 0.38f));
+        text.setColor(alpha(ring, 1f));
         c.drawText(b.label, bx, by + text.getTextSize() * 0.36f, text);
+    }
+
+    private void octagon(float cx, float cy, float r) {
+        path.reset();
+        for (int i = 0; i < 8; i++) {
+            double a = Math.PI / 4 * i + Math.PI / 8;
+            float px = cx + (float) Math.cos(a) * r, py = cy + (float) Math.sin(a) * r;
+            if (i == 0) path.moveTo(px, py);
+            else path.lineTo(px, py);
+        }
+        path.close();
     }
 
     /** A filled triangle (drawn, not a font glyph, so it looks the same on every device). */
