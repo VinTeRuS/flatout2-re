@@ -206,13 +206,15 @@ static long ResidentMiB() {
 }  // namespace native
 
 
-// big.LITTLE: keep the engine's main thread on the fast cores (cpu_capacity >= half of the largest). The scheduler
+// big.LITTLE: keep the engine's main thread off the slowest cores (everything above the smallest cpu_capacity: on a
+// Pixel 6 the two X1 and the two A76, not the A55). The prime cores alone (cap >= half of the largest, setting
+// pin_top_only = 1) burn several times the energy per frame for a load of 0.3 cores that the mid cores carry. The scheduler
 // usually gets there by itself, but a frame-bound thread that waits on the GPU looks idle to it now and then and
 // lands on a small core for a while. Setting big_cores (Android default 1).
 #ifdef __ANDROID__
-// The fast cores (cpu_capacity >= half of the largest); false when not big.LITTLE or unknown.
+// The cores above the smallest cpu_capacity; false when not big.LITTLE or unknown.
 static bool BigCoreSet(cpu_set_t* set, int* big_out, int* n_out) {
-    int caps[64] = {}, max_cap = 0, n = 0;
+    int caps[64] = {}, max_cap = 0, min_cap = 1 << 30, n = 0;
     for (; n < 64; ++n) {
         char path[96];
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", n);
@@ -221,12 +223,14 @@ static bool BigCoreSet(cpu_set_t* set, int* big_out, int* n_out) {
         if (fscanf(f, "%d", &caps[n]) != 1) caps[n] = 0;
         fclose(f);
         if (caps[n] > max_cap) max_cap = caps[n];
+        if (caps[n] < min_cap) min_cap = caps[n];
     }
     if (n == 0 || max_cap == 0) return false;
+    const bool top_only = native::SettingInt("pin_top_only", 0) != 0;
     CPU_ZERO(set);
     int big = 0;
     for (int i = 0; i < n; ++i) {
-        if (caps[i] * 2 >= max_cap) {
+        if (top_only ? caps[i] * 2 >= max_cap : caps[i] > min_cap) {
             CPU_SET(i, set);
             ++big;
         }
