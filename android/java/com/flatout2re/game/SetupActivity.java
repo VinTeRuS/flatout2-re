@@ -131,7 +131,7 @@ public class SetupActivity extends Activity {
 
     private void launch(File gameDir) {
         Intent game = new Intent(this, GameActivity.class);
-        String code = RoomUi.extractCode(getIntent().getDataString());  // flatout2re://join/CODE
+        String code = RoomLink.extractCode(getIntent().getDataString());  // flatout2re://join/CODE
         if (code != null) game.putExtra("join", code);
         if (GameActivity.running) {  // the game is already up: only hand over the invite
             startActivity(game);

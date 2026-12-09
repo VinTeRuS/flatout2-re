@@ -166,6 +166,15 @@ extern "C" RecompFn RecompLookup(uint32_t target) {
     }
 }
 
+// Replaces a recompiled function (the host implements it: room_lua.cpp).
+namespace native {
+bool OverrideRecomp(uint32_t va, RecompFn fn) {
+    if (!RecompLookup(va)) return false;
+    for (uint32_t h = HashOf(va);; h = (h + 1) & ((1u << kHashBits) - 1))
+        if (g_hash[h].va == va) { g_hash[h].fn = fn; return true; }
+}
+}  // namespace native
+
 // Thunks are not recompiled (Ghidra marks them as such): `jmp dword ptr [iat]` and `jmp rel32` are followed here.
 static uint32_t FollowThunks(uint32_t target) {
     for (int i = 0; i < 8; ++i) {

@@ -148,6 +148,14 @@ int SettingInt(const char* key, int def);
 std::string DataPath(const char* name);
 // Online room: starts the FO2RE_ROOM_HOST / FO2RE_ROOM_JOIN test hooks (room_jni.cpp).
 void RoomEnvInit();
+// mod.bfs with the in-game room screens (room_mod.cpp); RoomModHostPath serves the synthetic `patch` and `mod.bfs`.
+void RoomModInit();
+std::string RoomModHostPath(const std::string& rest);
+// Lua side of the room (room_lua.cpp): turns Network.CableDisconnected into Network:RoomCmd. Needs the image loaded.
+void RoomLuaInit();
+void RoomJoinAsync(const std::string& code);  // vlan join on a worker thread (Lua, deep link)
+void RoomSetCode(const std::string& code);
+std::string RoomGetCode();
 
 // Android performance hints (perf_hint.cpp): frame budget and per-frame work for the system's CPU clocking.
 void PerfHintStart(int fps_target);

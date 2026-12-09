@@ -40,7 +40,7 @@ RECOMP_OPT := -O2
 TSO ?= 1
 RECOMP_EXTRA := $(if $(filter 1,$(TSO)),-DRECOMP_TSO)
 DEP_INCLUDES := -I$(DEPS)/include
-LDFLAGS := -shared -Wl,-Bsymbolic -static-libstdc++ -Wl,--no-undefined -L$(DEPS)/lib -ldxvk_d3d9 -lSDL2 -llog -landroid
+LDFLAGS := -shared -Wl,-Bsymbolic -static-libstdc++ -Wl,--no-undefined -L$(DEPS)/lib -ldxvk_d3d9 -lSDL2 -lz -llog -landroid
 # Adreno: Turnip and libadrenotools from android/build-turnip.sh (arm64 only; built without them otherwise).
 TURNIP ?= $(HOME)/flatout2-re-data/android-turnip
 ifneq ($(and $(filter arm64-v8a,$(ABI)),$(wildcard $(TURNIP)/lib/libadrenotools.a)),)
@@ -63,7 +63,7 @@ OUT ?= ../../build/native
 DXVK_LIB ?= $(DXVK)/build-native/src/d3d9
 TARGET_FLAGS :=
 DEP_INCLUDES :=
-LDFLAGS := -pthread -L$(DXVK_LIB) -Wl,-rpath,$(DXVK_LIB) -ldxvk_d3d9 -lSDL2
+LDFLAGS := -pthread -L$(DXVK_LIB) -Wl,-rpath,$(DXVK_LIB) -ldxvk_d3d9 -lSDL2 -lz
 BINARY := fo2-native
 endif
 
@@ -85,7 +85,7 @@ endif
 
 SRCS := main.cpp memory.cpp loader.cpp imports.cpp runtime.cpp thread.cpp kernel32.cpp msvcrt.cpp user32.cpp \
         advapi32.cpp misc.cpp d3d9.cpp input.cpp dinput.cpp gamepad.cpp config.cpp watchdog.cpp vulkan_driver.cpp \
-        perf_hint.cpp stubs.cpp dsound.cpp profiler.cpp winext.cpp fo2_imports.cpp debug.cpp room_jni.cpp
+        perf_hint.cpp stubs.cpp dsound.cpp profiler.cpp winext.cpp fo2_imports.cpp debug.cpp room_jni.cpp room_lua.cpp room_mod.cpp room_script.cpp bfs.cpp
 # Virtual LAN (online rooms) and its crypto library; compiled with the vlan sources' own warning level.
 VLAN_SRCS := vlan.cpp vlan_crypto.cpp vlan_mqtt.cpp
 MONOCYPHER := ../../third_party/monocypher/monocypher.c

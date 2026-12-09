@@ -161,6 +161,7 @@ std::string HostPath(const char* win_path) {
         (full.size() == game.size() || full[game.size()] == '\\')) {
         host = g_game_dir;
         rest = full.substr(game.size());
+        if (std::string m = RoomModHostPath(rest); !m.empty()) return m;
         static const char kUser[] = "\\userdata";  // saves and settings live outside the (read-only) install
         if (strncasecmp(rest.c_str(), kUser, sizeof(kUser) - 1) == 0 && (rest.size() == sizeof(kUser) - 1 || rest[sizeof(kUser) - 1] == '\\')) {
             static const std::string user = [] {

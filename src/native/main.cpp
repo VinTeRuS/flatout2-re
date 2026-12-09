@@ -424,6 +424,8 @@ int main(int argc, char** argv) {
     if (!LoadImage(exe.c_str(), &g_engine, kEngineBase)) StartupFailure("Cannot load FlatOut2.exe.");
     g_engine_lo = g_engine.base;
     g_engine_hi = g_engine.base + g_engine.size;
+    RoomModInit();
+    RoomLuaInit();
     SetupStaticTls(main_thread);  // the main thread was attached before the exe (and its TLS template) existed
 
     StartWatchdog(&g_frames);  // counted by Present (d3d9.cpp)

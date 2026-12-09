@@ -109,7 +109,7 @@ public class GameActivity extends SDLActivity {
         if (code == null) return;
         i.removeExtra("join");
         // after the engine's libraries and the controls are up
-        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> RoomUi.joinFromLink(this, code), 1500);
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> RoomLink.join(code), 1500);
     }
 
     @Override
@@ -122,12 +122,10 @@ public class GameActivity extends SDLActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        RoomUi.foreground = true;
     }
 
     @Override
     protected void onPause() {
-        RoomUi.foreground = false;
         super.onPause();
     }
 
