@@ -114,7 +114,7 @@ uint32_t g_chunk_ptr = 0, g_chunk_end = 0;
 void InitClasses() {
     int n = 0;
     for (uint32_t s = 32; s <= 512; s += 32) g_class_size[n++] = s;       // 16 classes
-    for (uint32_t s = 768; s <= 65536 && n < kClasses; s += s / 2) g_class_size[n++] = s;
+    for (uint32_t s = 768; s <= 65536 && n < kClasses; s += s / 2) g_class_size[n++] = RoundUp(s, 16);  // keep every block 16-byte aligned
     while (n < kClasses) g_class_size[n++] = 0xffffffffu;
 }
 

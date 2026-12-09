@@ -23,7 +23,8 @@ def ok(md, pe, base, va):
     n = 0
     end = va
     for i in md.disasm(code, va):
-        if i.mnemonic in BAD or "ss:" in i.op_str or "es:" in i.op_str or "ds:" in i.op_str or "cs:" in i.op_str:
+        # explicit es/cs/ss/ds override prefixes (fs: is SEH and stays; string ops print es: without a prefix byte)
+        if i.mnemonic in BAD or i.bytes[0] in (0x26, 0x2E, 0x36, 0x3E):
             return False
         if i.mnemonic == "add" and i.op_str == "byte ptr [eax], al":  # zero bytes
             return False
