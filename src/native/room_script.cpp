@@ -1,8 +1,8 @@
-// Our own Lua for the in-game online room (Multiplayer > LAN). Written to mod.bfs on the player's device (room_mod.cpp);
-// it is loaded by one appended dofile line in the player's own langame.bed.
+// Our own Lua for the in-game online room (Multiplayer > ONLINE). Written to mod.bfs on the player's device (room_mod.cpp);
+// it is loaded by one appended dofile line in the player's own multiplayermenu.bed.
 namespace native {
 
-extern const int kRoomScriptVersion = 3;
+extern const int kRoomScriptVersion = 4;
 
 extern const char* const kRoomScript = R"LUA(
 -- fo2re_room.bed: online room screens (talks to the host through Network:RoomCmd, room_lua.cpp)
@@ -69,17 +69,24 @@ local function wrapAll()
 	for i = 1, table.getn(names) do wrapUpdate(names[i]) end
 end
 
--- ---- room screen ----
+-- ---- room screen (Multiplayer > ONLINE) ----
 menu_fo2re_room = CreateMenuFromTemplate("template_basic")
-menu_fo2re_room.options.title = wstr("ONLINE ROOM")
-menu_fo2re_room.back = function() EnterMenu("menu_lan_modeselect") end
+menu_fo2re_room.options.title = wstr("ONLINE")
+menu_fo2re_room.back = function() EnterMenu("menu_multiplayer") end
 local room_sig = ""
-local room_connected_seen = false
+local room_autoproceed = false  -- a client that just joined goes on into the LAN flow by itself
 
 local function roomSig(st)
 	local sig = st.state .. ":" .. st.n
 	for i = 11, table.getn(st) do sig = sig .. string.match(st[i], "^[^,]+,%d") end
 	return sig
+end
+
+-- once the room is up, ONLINE goes on exactly like the LAN item
+local function proceed()
+	room_autoproceed = false
+	MultiplayerMode = MPMODE_LAN
+	EnterMenu("menu_lan_modeselect")
 end
 
 function menu_fo2re_room.create(self)
@@ -88,6 +95,14 @@ function menu_fo2re_room.create(self)
 	local st = status()
 	room_sig = roomSig(st)
 	self.items = {}
+	if st.state == 0 or st.state >= 3 then
+		table.insert(self.items, MENUITEM(wstr("CREATE ROOM"), function() cmd("host"); EnterMenu("menu_fo2re_room") end, ICON(self, "icon_xbl_create_game")))
+		table.insert(self.items, MENUITEM(wstr("JOIN BY CODE"), function() EnterMenu("menu_fo2re_code") end, ICON(self, "icon_xbl_optimatch")))
+		return
+	end
+	if st.state == 2 then
+		table.insert(self.items, MENUITEM(wstr("CONTINUE"), proceed, ICON(self, "icon_xbl_optimatch")))
+	end
 	if st.host and st.state == 2 then
 		for i = 11, table.getn(st) do
 			local ip, me = string.match(st[i], "^([^,]+),(%d)")
@@ -97,13 +112,13 @@ function menu_fo2re_room.create(self)
 			end
 		end
 	end
-	table.insert(self.items, MENUITEM(wstr("LEAVE ROOM"), function() cmd("leave"); EnterMenu("menu_lan_modeselect") end, ICON(self, "icon_xbl_optimatch")))
+	table.insert(self.items, MENUITEM(wstr("LEAVE ROOM"), function() room_autoproceed = false; cmd("leave"); EnterMenu("menu_fo2re_room") end, ICON(self, "icon_xbl_optimatch")))
 end
 
 local function roomLines(st)
 	local l = {}
 	if st.state == 0 then
-		l[1] = "NO ROOM"
+		l[1] = "NO ROOM - CREATE ONE OR JOIN BY CODE"
 	elseif st.host then
 		l[1] = "ROOM CODE  " .. st.code
 		l[2] = (st.state == 2) and ("PLAYERS " .. st.n .. "/8 - SHARE THE CODE") or "STARTING..."
@@ -153,12 +168,7 @@ function menu_fo2re_room.update(self, time)
 		if w then w:SetTitle(wstr(l[i] or "")) end
 	end
 	if roomSig(st) ~= room_sig then EnterMenu("menu_fo2re_room"); return end
-	if st.state ~= 2 or st.host then
-		room_connected_seen = false
-	elseif not room_connected_seen and not GUI:IsMenuAnimating() then
-		room_connected_seen = true
-		EnterMenu("menu_lan_modeselect")
-	end
+	if room_autoproceed and st.state == 2 and not st.host and not GUI:IsMenuAnimating() then proceed() end
 end
 
 function menu_fo2re_room.deinit(self)
@@ -168,7 +178,7 @@ end
 -- ---- code entry ----
 menu_fo2re_code = CreateMenuFromTemplate("template_basic")
 menu_fo2re_code.options.title = wstr("JOIN BY CODE")
-menu_fo2re_code.back = function() EnterMenu("menu_lan_modeselect") end
+menu_fo2re_code.back = function() EnterMenu("menu_fo2re_room") end
 
 function menu_fo2re_code.create(self)
 	self.parent:create(self)
@@ -184,13 +194,14 @@ function menu_fo2re_code.init(self)
 		InputResources = { self:getResource("keyboard_title_bars_tip2"), self:getResource("keyboard_title_bars_main2") },
 		KeyboardResources = { self:getResource("keyboard_bg_tip"), self:getResource("keyboard_bg_main") } }
 	function kb.onBack(self)
-		EnterMenu("menu_lan_modeselect")
+		EnterMenu("menu_fo2re_room")
 		playmenusound_back()
 	end
 	function kb.onAction(self)
 		local code = ConvertFromWString(wm.GetTextInput())
 		if code ~= "" then
 			cmd("join", code)
+			room_autoproceed = true
 			EnterMenu("menu_fo2re_room")
 		end
 	end
@@ -205,25 +216,21 @@ function menu_fo2re_code.update(self)
 	if PC then W("kb"):ProcessKeyQueue() end
 end
 
--- ---- extra items on the LAN screen ----
-local orig_create = menu_lan_modeselect.create
-function menu_lan_modeselect.create(self)
+-- ---- the ONLINE item in the Multiplayer menu (replaces the dead GameSpy Internet item) ----
+local orig_create = menu_multiplayer.create
+function menu_multiplayer.create(self)
 	orig_create(self)
 	if not self.items then return end
-	local st = status()
-	if st.state ~= 0 and st.state ~= 3 then
-		table.insert(self.items, MENUITEM(wstr("ONLINE ROOM: " .. st.code .. " (" .. st.n .. "/8)"),
-			function() EnterMenu("menu_fo2re_room") end, ICON(self, "icon_xbl_create_game")))
+	local item = MENUITEM(wstr("ONLINE"), function() EnterMenu("menu_fo2re_room") end, ICON(self, "icon_online"))
+	if table.getn(self.items) >= 3 then
+		self.items[2] = item
 	else
-		table.insert(self.items, MENUITEM(wstr("ONLINE: CREATE ROOM"),
-			function() cmd("host"); EnterMenu("menu_fo2re_room") end, ICON(self, "icon_xbl_create_game")))
-		table.insert(self.items, MENUITEM(wstr("ONLINE: JOIN BY CODE"),
-			function() EnterMenu("menu_fo2re_code") end, ICON(self, "icon_xbl_optimatch")))
+		table.insert(self.items, item)
 	end
 end
 
-local orig_init = menu_lan_modeselect.init
-function menu_lan_modeselect.init(self)
+local orig_init = menu_multiplayer.init
+function menu_multiplayer.init(self)
 	orig_init(self)
 	wrapAll()
 end

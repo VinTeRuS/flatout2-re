@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.graphics.BlurMaskFilter;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -55,15 +56,9 @@ public class TouchControls extends View implements SensorEventListener {
     static native void nativeSetFpsLimit(int fps);
     // True while the game shows a menu (and before the exe is running).
     static native boolean nativeUiActive();
-    // The controls drawn by the native host with the game's own art (overlay.cpp): 1 ready, 0 unavailable (the
-    // player's archives lack the art), -1 not tried yet. Then Java draws the controls itself.
-    static native int nativeOverlayState();
-    // View size, then `count` controls of 8 floats: kind, id, cx, cy, hw, hh, pressed, alpha (see overlay.cpp).
-    static native void nativeOverlay(float[] data, int count);
-    // The frame's place in the window when it is pillarboxed: x, y, w, h; false when it fills the window.
-    static native boolean nativePresentRect(int[] out);
-
-    private static final int INK = 0xff0b0b0b, EDGE = 0xffffffff, ACCENT = 0xffff8a1f;
+    // FlatOut 2 colours in the shared hexagon / bracket-corner style: hazard yellow on black, orange when pressed.
+    private static final int ACCENT = 0xffffc20e, ACCENT_DIM = 0xff7a5a08, ORANGE = 0xfff7941d, INK = 0xff0b0b0b,
+            LABEL = 0xffffeab0;
     private static final int UI_POLL_MS = 100, REPEAT_FIRST_MS = 350, REPEAT_MS = 110;
     private static final float SWIPE_MIN_DP = 48;
     private static final long SWIPE_MAX_MS = 600;
@@ -97,6 +92,7 @@ public class TouchControls extends View implements SensorEventListener {
         final boolean repeat;    // auto-repeats while held (menu arrows)
         final boolean fromRight, fromBottom;
         final float dx, dy, sizeDp;
+        final float fx, fy;      // default place as fractions of the view (race layout); -1: use dx / dy
         float customX = -1, customY = -1;
         float size = 1;  // the layout editor's per-button size factor
         float cx, cy, r;
@@ -104,7 +100,7 @@ public class TouchControls extends View implements SensorEventListener {
         Runnable repeater;
 
         Button(String id, String label, int keycode, int arrow, boolean menu, boolean slide, boolean repeat,
-                boolean fromRight, float dx, boolean fromBottom, float dy, float sizeDp) {
+                boolean fromRight, float dx, boolean fromBottom, float dy, float sizeDp, float fx, float fy) {
             this.id = id;
             this.label = label;
             this.keycode = keycode;
@@ -117,6 +113,8 @@ public class TouchControls extends View implements SensorEventListener {
             this.fromBottom = fromBottom;
             this.dy = dy;
             this.sizeDp = sizeDp;
+            this.fx = fx;
+            this.fy = fy;
         }
 
         float dist2(float x, float y) {
@@ -129,33 +127,33 @@ public class TouchControls extends View implements SensorEventListener {
         }
     }
 
-    private static Button race(String id, String label, int key, boolean slide, boolean fromRight, float dx,
-            boolean fromBottom, float dy, float size) {
-        return new Button(id, label, key, NO_ARROW, false, slide, false, fromRight, dx, fromBottom, dy, size);
+    private static Button race(String id, String label, int key, boolean slide, float fx, float fy, float size) {
+        return new Button(id, label, key, NO_ARROW, false, slide, false, false, 0, false, 0, size, fx, fy);
     }
 
     private static Button menuArrow(String id, int key, int arrow, float dx, float dy) {
-        return new Button(id, "", key, arrow, true, false, true, false, dx, true, dy, 34);
+        return new Button(id, "", key, arrow, true, false, true, false, dx, true, dy, 34, -1, -1);
     }
 
-    // Offsets are in button units (dp * the size setting). Race: GAS big in the corner, BRAKE left of it (a bit
-    // lower), NITRO above GAS, HAND above BRAKE; radii 70 / 56 / 44 leave a gap between neighbours. Top edge, left
-    // of the gear: PAUSE / RESET / CAM / LOOK. Menu: D-pad bottom-left, OK big and BACK bottom-right.
+    // Race layout (fractions of the view; sizes in dp * the size setting), planned around the game's HUD: POSITION
+    // top-left, LAP top-right, minimap left-middle, speedometer bottom-right (~22% x 30%), driver name bottom-left.
+    // So the cluster sits just left of the speedometer (GAS big, BRAKE to its left, NITRO / HAND above them), the
+    // four top buttons and the gear sit in the clear top centre, and the right edge above the speedometer is free.
     private final Button[] buttons = {
-        race("GAS", "GAS", K_GAS, true, true, 80, true, 80, 70),
-        race("BRAKE", "BRAKE", K_BRAKE, true, true, 205, true, 62, 56),
-        race("NITRO", "NITRO", K_NITRO, true, true, 80, true, 196, 44),
-        race("HAND", "HAND", K_HANDBRAKE, true, true, 205, true, 168, 44),
-        race("PAUSE", "PAUSE", K_PAUSE, false, true, 100, false, 33, 24),
-        race("RESET", "RESET", K_RESET, false, true, 160, false, 33, 24),
-        race("CAM", "CAM", K_CAM, false, true, 220, false, 33, 24),
-        race("LOOK", "LOOK", K_LOOK, false, true, 280, false, 33, 24),
+        race("GAS", "GAS", K_GAS, true, 0.70f, 0.80f, 52),
+        race("BRAKE", "BRAKE", K_BRAKE, true, 0.565f, 0.84f, 42),
+        race("NITRO", "NITRO", K_NITRO, true, 0.70f, 0.50f, 34),
+        race("HAND", "HAND", K_HANDBRAKE, true, 0.565f, 0.55f, 34),
+        race("PAUSE", "PAUSE", K_PAUSE, false, 0.36f, 0.08f, 22),
+        race("RESET", "RESET", K_RESET, false, 0.44f, 0.08f, 22),
+        race("CAM", "CAM", K_CAM, false, 0.56f, 0.08f, 22),
+        race("LOOK", "LOOK", K_LOOK, false, 0.64f, 0.08f, 22),
         menuArrow("M_UP", K_UP, A_UP, 130, 182),
         menuArrow("M_DOWN", K_DOWN, A_DOWN, 130, 38),
         menuArrow("M_LEFT", K_LEFT, A_LEFT, 58, 110),
         menuArrow("M_RIGHT", K_RIGHT, A_RIGHT, 202, 110),
-        new Button("M_OK", "OK", K_OK, NO_ARROW, true, false, false, true, 100, true, 110, 60),
-        new Button("M_BACK", "BACK", K_PAUSE, NO_ARROW, true, false, false, true, 230, true, 80, 44),
+        new Button("M_OK", "OK", K_OK, NO_ARROW, true, false, false, true, 100, true, 110, 60, -1, -1),
+        new Button("M_BACK", "BACK", K_PAUSE, NO_ARROW, true, false, false, true, 230, true, 80, 44, -1, -1),
     };
 
     // ---- settings ----
@@ -215,14 +213,9 @@ public class TouchControls extends View implements SensorEventListener {
     private final float density;
     private final Path arrow = new Path();
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), edge = new Paint(Paint.ANTI_ALIAS_FLAG),
-            text = new Paint(Paint.ANTI_ALIAS_FLAG);
+            glow = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path path = new Path();
     private boolean uiActive = true;  // the game shows a menu (polled from the host)
-    private boolean nativeDraw = false;  // the native host draws the controls (see nativeOverlayState)
-    private boolean overlayHidden = true;  // the native list is empty (editor / settings panel open)
-    private final float[] overlayBuf = new float[2 + 32 * 8];
-    private final int[] presentRect = new int[4];
-    private boolean barred;  // the frame is pillarboxed: native controls must stay inside presentRect
-    private static final String[] OVERLAY_LABELS = {"GAS", "BRAKE", "NITRO", "HAND", "PAUSE", "RESET", "CAM", "LOOK"};
     private final RectF gearRect = new RectF(), steerZone = new RectF();
     private int gearPointer = -1;
     private final Map<Integer, Button> pointerButton = new HashMap<>();
@@ -264,7 +257,10 @@ public class TouchControls extends View implements SensorEventListener {
         }
         loadLayout();
         applyUiSettings();
-        text.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        text.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+        text.setLetterSpacing(0.08f);
+        glow.setStyle(Paint.Style.STROKE);
+        glow.setMaskFilter(new BlurMaskFilter(6 * density, BlurMaskFilter.Blur.NORMAL));
         text.setTextAlign(Paint.Align.CENTER);
         edge.setStyle(Paint.Style.STROKE);
         setHapticFeedbackEnabled(true);
@@ -281,21 +277,7 @@ public class TouchControls extends View implements SensorEventListener {
         }, UI_POLL_MS);
     }
 
-    private void pollOverlay() {
-        if (nativeDraw) return;
-        try {
-            if (nativeOverlayState() != 1) return;
-            barred = nativePresentRect(presentRect);
-        } catch (UnsatisfiedLinkError e) {
-            return;
-        }
-        nativeDraw = true;
-        layoutButtons(getWidth(), getHeight());
-        invalidate();
-    }
-
     private void pollUiMode() {
-        pollOverlay();
         boolean ui;
         try {
             ui = nativeUiActive();
@@ -305,6 +287,7 @@ public class TouchControls extends View implements SensorEventListener {
         if (ui == uiActive || editing) return;
         releaseAll();  // keys held in one layout must not stay down in the other
         uiActive = ui;
+        placeGear(getWidth());
         invalidate();
     }
 
@@ -380,9 +363,9 @@ public class TouchControls extends View implements SensorEventListener {
 
     private void loadLayout() {
         for (Button b : buttons) {
-            b.customX = prefs.getFloat("ui2pos" + b.id + "x", -1);
-            b.customY = prefs.getFloat("ui2pos" + b.id + "y", -1);
-            b.size = prefs.getFloat("ui2size" + b.id, 1);
+            b.customX = prefs.getFloat("ui3pos" + b.id + "x", -1);
+            b.customY = prefs.getFloat("ui3pos" + b.id + "y", -1);
+            b.size = prefs.getFloat("ui3size" + b.id, 1);
         }
     }
 
@@ -390,8 +373,8 @@ public class TouchControls extends View implements SensorEventListener {
         int w = Math.max(1, getWidth()), h = Math.max(1, getHeight());
         SharedPreferences.Editor ed = prefs.edit();
         for (Button b : buttons) {
-            ed.putFloat("ui2size" + b.id, b.size);
-            if (b.customX >= 0) ed.putFloat("ui2pos" + b.id + "x", b.cx / w).putFloat("ui2pos" + b.id + "y", b.cy / h);
+            ed.putFloat("ui3size" + b.id, b.size);
+            if (b.customX >= 0) ed.putFloat("ui3pos" + b.id + "x", b.cx / w).putFloat("ui3pos" + b.id + "y", b.cy / h);
         }
         ed.apply();
     }
@@ -401,7 +384,7 @@ public class TouchControls extends View implements SensorEventListener {
         for (Button b : buttons) {
             b.customX = b.customY = -1;
             b.size = 1;
-            ed.remove("ui2pos" + b.id + "x").remove("ui2pos" + b.id + "y").remove("ui2size" + b.id);
+            ed.remove("ui3pos" + b.id + "x").remove("ui3pos" + b.id + "y").remove("ui3size" + b.id);
         }
         selected = null;
         ed.apply();
@@ -422,24 +405,25 @@ public class TouchControls extends View implements SensorEventListener {
                 b.cx = b.customX * w;
                 b.cy = b.customY * h;
             } else {
-                b.cx = b.fromRight ? w - b.dx * u : b.dx * u;
-                b.cy = b.fromBottom ? h - b.dy * u : b.dy * u;
+                if (b.fx >= 0) {
+                    b.cx = b.fx * w;
+                    b.cy = b.fy * h;
+                } else {
+                    b.cx = b.fromRight ? w - b.dx * u : b.dx * u;
+                    b.cy = b.fromBottom ? h - b.dy * u : b.dy * u;
+                }
             }
         }
         steerZone.set(0, h * ZONE_TOP, w * ZONE_W, h);
-        if (nativeDraw && barred) {
-            // The game's frame is narrower than the window and the native controls are part of the frame: keep
-            // everything inside it.
-            final float l = presentRect[0], t = presentRect[1], rr = l + presentRect[2], bb = t + presentRect[3];
-            for (Button b : buttons) {
-                b.cx = Math.max(l + b.r, Math.min(rr - b.r, b.cx));
-                b.cy = Math.max(t + b.r, Math.min(bb - b.r, b.cy));
-            }
-            steerZone.set(l, Math.max(t, h * ZONE_TOP), l + presentRect[2] * ZONE_W, bb);
-        }
-        gearRect.set(w - 58 * density, 12 * density, w - 14 * density, 56 * density);
+        placeGear(w);
         float pw = Math.min(w * 0.92f, 760 * density), ph = Math.min(h * 0.94f, 400 * density);
         panel.set((w - pw) / 2, (h - ph) / 2, (w + pw) / 2, (h + ph) / 2);
+    }
+
+    /** The gear: top centre in a race (the corners hold the game's POSITION and LAP), top right in the menus. */
+    private void placeGear(int w) {
+        float cx = uiActive ? w - 36 * density : w * 0.5f;
+        gearRect.set(cx - 22 * density, 12 * density, cx + 22 * density, 56 * density);
     }
 
     // ---- input to SDL ----
@@ -754,29 +738,60 @@ public class TouchControls extends View implements SensorEventListener {
                 Color.blue(color));
     }
 
+    private void hexagon(float cx, float cy, float r) {
+        path.reset();
+        for (int i = 0; i < 6; i++) {
+            double a = Math.PI / 3 * i + Math.PI / 6;
+            float px = cx + (float) Math.cos(a) * r, py = cy + (float) Math.sin(a) * r;
+            if (i == 0) path.moveTo(px, py);
+            else path.lineTo(px, py);
+        }
+        path.close();
+    }
+
+    /** Bracket corners around a rectangle. */
+    private void brackets(Canvas c, RectF r, float len, Paint p) {
+        c.drawLine(r.left, r.top, r.left + len, r.top, p);
+        c.drawLine(r.left, r.top, r.left, r.top + len, p);
+        c.drawLine(r.right, r.top, r.right - len, r.top, p);
+        c.drawLine(r.right, r.top, r.right, r.top + len, p);
+        c.drawLine(r.left, r.bottom, r.left + len, r.bottom, p);
+        c.drawLine(r.left, r.bottom, r.left, r.bottom - len, p);
+        c.drawLine(r.right, r.bottom, r.right - len, r.bottom, p);
+        c.drawLine(r.right, r.bottom, r.right, r.bottom - len, p);
+    }
+
     private void drawButton(Canvas c, Button b) {
         final boolean down = b.pointer >= 0;
-        Bitmap bmp = cached(b.id + (down ? ":1:" : ":0:") + b.r, b.r + 4 * density,
+        Bitmap bmp = cached(b.id + (down ? ":1:" : ":0:") + b.r, b.r + 12 * density,
                 (cc, x, y) -> paintButton(cc, b, x, y, down));
         blit.setAlpha(Math.round(255 * opacity));
         c.drawBitmap(bmp, b.cx - bmp.getWidth() / 2f, b.cy - bmp.getHeight() / 2f, blit);
     }
 
-    /** Translucent disc with a thin white rim; orange when pressed. */
+    /** Black hexagon with a glowing hazard-yellow rim and an inner ring; orange when pressed. */
     private void paintButton(Canvas c, Button b, float bx, float by, boolean down) {
+        hexagon(bx, by, b.r);
         fill.setStyle(Paint.Style.FILL);
-        fill.setColor(down ? 0xd0ff8a1f : 0x90202020);
-        c.drawCircle(bx, by, b.r, fill);
-        edge.setStrokeWidth(2 * density);
-        edge.setColor(down ? 0xffffffff : 0xc0ffffff);
-        c.drawCircle(bx, by, b.r - density, edge);
+        fill.setColor(alpha(down ? 0xd0f7941d : 0xa00b0b0b, 1f));
+        c.drawPath(path, fill);
+        glow.setStrokeWidth(4 * density);
+        glow.setColor(alpha(down ? ORANGE : ACCENT, down ? 1f : 0.55f));
+        c.drawPath(path, glow);
+        edge.setStrokeWidth(1.8f * density);
+        edge.setColor(alpha(down ? 0xffffe8c0 : ACCENT, 1f));
+        c.drawPath(path, edge);
+        hexagon(bx, by, b.r * 0.78f);
+        edge.setStrokeWidth(0.8f * density);
+        edge.setColor(alpha(ACCENT_DIM, 0.9f));
+        c.drawPath(path, edge);
         if (b.arrow != NO_ARROW) {
-            fill.setColor(0xffffffff);
-            drawArrow(c, bx, by, b.r * 0.42f, b.arrow);
+            fill.setColor(alpha(down ? 0xffffffff : LABEL, 1f));
+            drawArrow(c, bx, by, b.r * 0.36f, b.arrow);
             return;
         }
-        text.setTextSize(Math.min(18 * density, b.r * (b.label.length() > 4 ? 0.32f : 0.42f)));
-        text.setColor(0xffffffff);
+        text.setTextSize(Math.min(14 * density, b.r * (b.label.length() > 4 ? 0.30f : 0.42f)));
+        text.setColor(alpha(down ? 0xffffffff : LABEL, 1f));
         c.drawText(b.label, bx, by + text.getTextSize() * 0.36f, text);
     }
 
@@ -809,7 +824,10 @@ public class TouchControls extends View implements SensorEventListener {
         c.drawPath(arrow, fill);
     }
 
-    /** The steering zone as two big translucent pads with the dead band between them; the held side lights up. */
+    /**
+     * The steering zone as two long hexagon pads with bracket corners and the dead band between them; the held side
+     * fills orange. The fill is light so the game's minimap and driver name stay readable underneath.
+     */
     private void drawSteerPads(Canvas c) {
         float mid = steerZone.centerX(), dead = steerZone.width() * DEAD_BAND, pad = 6 * density;
         float top = steerZone.top + pad, bottom = steerZone.bottom - pad;
@@ -817,33 +835,55 @@ public class TouchControls extends View implements SensorEventListener {
             boolean left = side < 0, down = steerKey == (left ? K_LEFT : K_RIGHT);
             RectF r = left ? new RectF(steerZone.left + pad, top, mid - dead, bottom)
                     : new RectF(mid + dead, top, steerZone.right - pad, bottom);
+            float cut = Math.min(r.height() * 0.22f, r.width() * 0.3f), my = r.centerY();
+            path.reset();  // an elongated hexagon: the outer edge is pointed, the inner edge is flat
+            if (left) {
+                path.moveTo(r.left + cut, r.top);
+                path.lineTo(r.right, r.top);
+                path.lineTo(r.right, r.bottom);
+                path.lineTo(r.left + cut, r.bottom);
+                path.lineTo(r.left, my + cut);
+                path.lineTo(r.left, my - cut);
+            } else {
+                path.moveTo(r.left, r.top);
+                path.lineTo(r.right - cut, r.top);
+                path.lineTo(r.right, my - cut);
+                path.lineTo(r.right, my + cut);
+                path.lineTo(r.right - cut, r.bottom);
+                path.lineTo(r.left, r.bottom);
+            }
+            path.close();
             fill.setStyle(Paint.Style.FILL);
-            fill.setColor(alpha(down ? 0xd0ff8a1f : 0x70202020, 0.8f));
-            c.drawRoundRect(r, 28 * density, 28 * density, fill);
+            fill.setColor(alpha(down ? 0xd0f7941d : 0x40000000, 0.8f));
+            c.drawPath(path, fill);
+            edge.setStrokeWidth(1.4f * density);
+            edge.setColor(alpha(down ? 0xffffe8c0 : ACCENT, 0.8f));
+            c.drawPath(path, edge);
             edge.setStrokeWidth(2 * density);
-            edge.setColor(alpha(0xc0ffffff, 0.8f));
-            c.drawRoundRect(r, 28 * density, 28 * density, edge);
-            fill.setColor(alpha(0xffffffff, 0.9f));
-            drawArrow(c, r.centerX(), r.centerY(), Math.min(r.width(), r.height()) * 0.18f, left ? A_LEFT : A_RIGHT);
+            edge.setColor(alpha(ACCENT, 1f));
+            brackets(c, r, 18 * density, edge);
+            fill.setColor(alpha(down ? 0xffffffff : LABEL, 0.9f));
+            drawArrow(c, r.centerX(), r.centerY(), Math.min(r.width(), r.height()) * 0.16f, left ? A_LEFT : A_RIGHT);
         }
     }
 
+    /** A bracket-cornered plate with a label (settings panel and editor). */
     private void drawPill(Canvas c, RectF r, String label, boolean active) {
         fill.setStyle(Paint.Style.FILL);
-        fill.setColor(alpha(active ? 0xd0ff8a1f : 0xa0202020, 1f));
-        c.drawRoundRect(r, 10 * density, 10 * density, fill);
+        fill.setColor(alpha(active ? 0xc0f7941d : 0xa00b0b0b, 1f));
+        c.drawRect(r, fill);
         edge.setStrokeWidth(1.5f * density);
-        edge.setColor(alpha(EDGE, 1f));
-        c.drawRoundRect(r, 10 * density, 10 * density, edge);
+        edge.setColor(alpha(ACCENT, 1f));
+        brackets(c, r, 9 * density, edge);
         text.setTextSize(14 * density);
-        text.setColor(alpha(0xffffffff, 1f));
+        text.setColor(alpha(LABEL, 1f));
         c.drawText(label, r.centerX(), r.centerY() + 5 * density, text);
     }
 
     private void drawGear(Canvas c) {
         float cx = gearRect.centerX(), cy = gearRect.centerY(), r = gearRect.width() * 0.32f;
         edge.setStrokeWidth(2.2f * density);
-        edge.setColor(alpha(EDGE, 1f));
+        edge.setColor(alpha(ACCENT, 1f));
         for (int i = 0; i < 8; i++) {
             double a = Math.PI / 4 * i;
             c.drawLine(cx + (float) Math.cos(a) * r, cy + (float) Math.sin(a) * r,
@@ -865,30 +905,31 @@ public class TouchControls extends View implements SensorEventListener {
         }
         String line = String.format("%.0f FPS  %.1f MS  %d MB", fps, ms, mem);
         text.setTextSize(13 * density);
-        text.setTextAlign(Paint.Align.LEFT);
         text.setColor(fps >= 50 ? 0xff7dff7a : fps >= 28 ? 0xffffd060 : 0xffff5a4a);
-        c.drawText(line, 16 * density, 74 * density, text);
-        text.setTextAlign(Paint.Align.CENTER);
+        c.drawText(line, getWidth() / 2f, 78 * density, text);
     }
 
     private void drawPanel(Canvas c) {
         c.drawColor(0x99000000);
         fill.setStyle(Paint.Style.FILL);
         fill.setColor(0xf00b0b0b);
-        c.drawRoundRect(panel, 14 * density, 14 * density, fill);
+        c.drawRect(panel, fill);
+        edge.setStrokeWidth(3 * density);
+        edge.setColor(0x60ffc20e);
+        c.drawRect(panel, edge);
         edge.setStrokeWidth(2 * density);
         edge.setColor(ACCENT);
-        c.drawRoundRect(panel, 14 * density, 14 * density, edge);
+        brackets(c, panel, 22 * density, edge);
         float pad = 22 * density;
         text.setTextSize(20 * density);
         text.setColor(ACCENT);
         c.drawText(RoomLink.tr("SETTINGS", "НАСТРОЙКИ"), panel.centerX(), panel.top + 36 * density, text);
         text.setTextSize(11 * density);
-        text.setColor(0xffa0a0a0);
+        text.setColor(0xffa09880);
         text.setTextAlign(Paint.Align.LEFT);
         c.drawText(SetupActivity.CREDIT, panel.left + pad, panel.top + 34 * density, text);
         text.setTextAlign(Paint.Align.RIGHT);
-        text.setColor(0xff5ab4ff);
+        text.setColor(0xffffc04d);
         String support = "Telegram: @vinterusports";
         c.drawText(support, panel.right - pad, panel.top + 34 * density, text);
         float sw = text.measureText(support);
@@ -908,7 +949,7 @@ public class TouchControls extends View implements SensorEventListener {
             float colLeft = panel.left + pad + (i / rows) * (colW + pad), colRight = colLeft + colW;
             float y = top + rowH * (i % rows) + rowH / 2;
             text.setTextAlign(Paint.Align.LEFT);
-            text.setColor(0xffe0e0e0);
+            text.setColor(0xfff0e4c8);
             c.drawText(s.label + (s.engine && !s.key.equals("fps_limit") ? " *" : ""), colLeft, y + 5 * density, text);
             float vx = colRight - 62 * density;
             RectF l = new RectF(vx - 64 * density, y - rowH / 2, vx - 32 * density, y + rowH / 2);
@@ -917,12 +958,12 @@ public class TouchControls extends View implements SensorEventListener {
             rightArrows.add(r);
             text.setTextAlign(Paint.Align.CENTER);
             text.setColor(ACCENT);
-            c.drawText("<", l.centerX(), y + 6 * density, text);
-            c.drawText(">", r.centerX(), y + 6 * density, text);
+            c.drawText("\u2039", l.centerX(), y + 6 * density, text);
+            c.drawText("\u203a", r.centerX(), y + 6 * density, text);
             text.setColor(0xffffffff);
             c.drawText(s.names[s.index], vx, y + 5 * density, text);
             edge.setStrokeWidth(0.6f * density);
-            edge.setColor(0x40ffffff);
+            edge.setColor(0x40ffc20e);
             c.drawLine(colLeft, y + rowH / 2, colRight, y + rowH / 2, edge);
         }
         text.setTextAlign(Paint.Align.CENTER);
@@ -937,7 +978,7 @@ public class TouchControls extends View implements SensorEventListener {
             drawPill(c, restartRect, RoomLink.tr("RESTART", "ПЕРЕЗАПУСК"), true);
         } else {
             text.setTextSize(11 * density);
-            text.setColor(0xffa0a0a0);
+            text.setColor(0xffa09880);
             c.drawText(RoomLink.tr("* after restart", "* после перезапуска"), restartRect.centerX(), by + 4 * density, text);
         }
     }
@@ -950,7 +991,7 @@ public class TouchControls extends View implements SensorEventListener {
         }
         float cx = getWidth() * 0.38f, top = 16 * density;  // left of centre: clear of the buttons on the top right
         text.setTextSize(15 * density);
-        text.setColor(0xffffffff);
+        text.setColor(LABEL);
         c.drawText(RoomLink.tr("Drag the buttons, tap one to resize it", "Перетащите кнопки, нажмите для размера"), cx, top + 70 * density, text);
         resetRect.set(cx - 162 * density, top, cx - 12 * density, top + 38 * density);
         doneRect.set(cx + 12 * density, top, cx + 162 * density, top + 38 * density);
@@ -961,14 +1002,15 @@ public class TouchControls extends View implements SensorEventListener {
         if (selected != null) {
             edge.setStrokeWidth(2.5f * density);
             edge.setColor(0xffffffff);
-            c.drawCircle(selected.cx, selected.cy, selected.r + 6 * density, edge);
+            hexagon(selected.cx, selected.cy, selected.r + 6 * density);
+            c.drawPath(path, edge);
             float y = top + 96 * density;
             smallerRect.set(cx - 150 * density, y, cx - 60 * density, y + 38 * density);
             biggerRect.set(cx + 60 * density, y, cx + 150 * density, y + 38 * density);
             drawPill(c, smallerRect, "−", false);
             drawPill(c, biggerRect, "+", false);
             text.setTextSize(15 * density);
-            text.setColor(0xffffffff);
+            text.setColor(LABEL);
             c.drawText((selected.label.isEmpty() ? selected.id : selected.label) + "  " + Math.round(selected.size * 100) + "%", cx, y + 25 * density, text);
         } else {
             smallerRect.setEmpty();
@@ -985,72 +1027,21 @@ public class TouchControls extends View implements SensorEventListener {
     @Override
     protected void onDetachedFromWindow() {
         releaseAll();
-        if (nativeDraw) nativeOverlay(overlayBuf, 0);
         ((SensorManager) getContext().getSystemService(Context.SENSOR_SERVICE)).unregisterListener(this);
         super.onDetachedFromWindow();
     }
 
-    /** Hands the visible controls to the native host, which draws them with the game's art. */
-    private void sendOverlay() {
-        final float[] d = overlayBuf;
-        int n = 0, o = 2;
-        d[0] = getWidth();
-        d[1] = getHeight();
-        if (!uiActive && !tilt) {
-            float mid = steerZone.centerX(), dead = steerZone.width() * DEAD_BAND, pad = 6 * density;
-            float top = steerZone.top + pad, bottom = steerZone.bottom - pad;
-            for (int side = 0; side < 2; side++) {
-                float x0 = side == 0 ? steerZone.left + pad : mid + dead, x1 = side == 0 ? mid - dead : steerZone.right - pad;
-                boolean down = steerKey == (side == 0 ? K_LEFT : K_RIGHT);
-                o = put(d, o, 3, side, (x0 + x1) / 2, (top + bottom) / 2, (x1 - x0) / 2, (bottom - top) / 2, down);
-                n++;
-            }
-        }
-        for (Button b : buttons) {
-            if (!visible(b)) continue;
-            int kind = b.arrow != NO_ARROW ? 2 : b.menu ? 1 : 0, id = b.arrow;
-            if (kind == 1) id = b.keycode == K_OK ? 0 : 1;
-            if (kind == 0) id = Math.max(0, java.util.Arrays.asList(OVERLAY_LABELS).indexOf(b.label));
-            o = put(d, o, kind, id, b.cx, b.cy, b.r, b.r, b.pointer >= 0);
-            n++;
-        }
-        nativeOverlay(d, n);
-        overlayHidden = n == 0;
-    }
-
-    private int put(float[] d, int o, int kind, int id, float cx, float cy, float hw, float hh, boolean down) {
-        d[o] = kind;
-        d[o + 1] = id;
-        d[o + 2] = cx;
-        d[o + 3] = cy;
-        d[o + 4] = hw;
-        d[o + 5] = hh;
-        d[o + 6] = down ? 1 : 0;
-        d[o + 7] = opacity;
-        return o + 8;
-    }
-
     @Override
     protected void onDraw(Canvas canvas) {
-        if (nativeDraw && (editing || panelOpen)) {
-            if (!overlayHidden) {
-                nativeOverlay(overlayBuf, 0);
-                overlayHidden = true;
-            }
-        }
         if (editing) {
             drawEditor(canvas);
             return;
         }
         drawGear(canvas);
         if (showFps) drawPerf(canvas);
-        if (nativeDraw && !panelOpen) {
-            sendOverlay();
-        } else {
-            if (!uiActive && !tilt) drawSteerPads(canvas);
-            for (Button b : buttons) {
-                if (visible(b)) drawButton(canvas, b);
-            }
+        if (!uiActive && !tilt) drawSteerPads(canvas);
+        for (Button b : buttons) {
+            if (visible(b)) drawButton(canvas, b);
         }
         if (panelOpen) drawPanel(canvas);
     }

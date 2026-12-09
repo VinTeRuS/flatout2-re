@@ -1164,7 +1164,6 @@ M(IDirect3DQuery9, GetData) {
     Return(c, uint32_t(r), 4);
 }
 
-void OverlayPresent(IDirect3DDevice9* dev);  // overlay.cpp
 void RtLog();
 void ApiLog(uint64_t frame);
 void GpuFrame(IDirect3DDevice9* dev, uint64_t frame);
@@ -1256,7 +1255,6 @@ M(IDirect3DDevice9, Present) {
         }
     }
 #endif
-    OverlayPresent(dev);
     MaybeScreenshot(dev);
     GpuFrame(dev, frame);
     RECT bars;

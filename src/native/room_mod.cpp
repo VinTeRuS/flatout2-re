@@ -1,4 +1,4 @@
-// mod.bfs for the online room screens. Nothing of the game is shipped: at start-up the host reads langame.bed from the
+// mod.bfs for the online room screens. Nothing of the game is shipped: at start-up the host reads multiplayermenu.bed from the
 // player's own archives, appends one dofile line, adds our own script (room_script.cpp) and writes both into a private
 // archive in the data dir. The game gets it through a synthetic `patch` list (original list + mod.bfs); the player's
 // game folder is never touched (HostPath asks RoomModHostPath).
@@ -57,18 +57,18 @@ void RoomModInit() {
     struct stat st;
     if (!(Slurp(ver, &have) && have == stamp && stat(mod.c_str(), &st) == 0 && stat(plist.c_str(), &st) == 0)) {
         std::vector<uint8_t> lg;
-        if (!BfsRead("data/scripts/langame.bed", lg)) {
-            Log("room mod: langame.bed not found in the archives, skipped");
+        if (!BfsRead("data/scripts/multiplayermenu.bed", lg)) {
+            Log("room mod: multiplayermenu.bed not found in the archives, skipped");
             return;
         }
         std::string text(lg.begin(), lg.end());
-        if (text.find("menu_lan_modeselect.create") == std::string::npos || text.find("fo2re_room") != std::string::npos) {
-            Log("room mod: langame.bed has an unexpected shape, skipped");
+        if (text.find("menu_multiplayer.create") == std::string::npos || text.find("fo2re_room") != std::string::npos) {
+            Log("room mod: multiplayermenu.bed has an unexpected shape, skipped");
             return;
         }
         text += "\r\ndofile(\"data/scripts/fo2re_room.bed\")\r\n";
         std::vector<std::pair<std::string, std::string>> files = {
-            {"data/scripts/langame.bed", text}, {"data/scripts/fo2re_room.bed", kRoomScript}};
+            {"data/scripts/multiplayermenu.bed", text}, {"data/scripts/fo2re_room.bed", kRoomScript}};
         std::string list = patch;
         while (!list.empty() && (list.back() == '\n' || list.back() == '\r' || list.back() == ' ')) list.pop_back();
         list += "\r\nmod.bfs";
