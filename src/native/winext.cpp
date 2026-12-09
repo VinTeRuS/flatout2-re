@@ -440,7 +440,8 @@ F(timeGetTime) {
 F(DirectSoundEnumerateA) {
     uint32_t cb = Arg(c, 0), ctx = Arg(c, 1);
     static uint32_t desc = GuestStrdup("Primary Sound Driver"), mod = GuestStrdup("");
-    if (cb) GuestCall(cb, {0, desc, mod, ctx});
+    // audio = 0: list no device, so FMOD picks its no-sound output instead of failing DirectSoundCreate half-way
+    if (cb && SettingInt("audio", 1) != 0) GuestCall(cb, {0, desc, mod, ctx});
     Return(c, 0, 2);
 }
 F(DirectSoundCaptureEnumerateA) { Return(c, 0, 2); }
@@ -728,6 +729,10 @@ const ImportDef kWinExt[] = {
     {"ole32.dll", "CoCreateInstance", f_CoCreateInstance}, {"winmm.dll", "timeGetTime", f_timeGetTime},
     {"dsound.dll", "#2", f_DirectSoundEnumerateA}, {"dsound.dll", "#7", f_DirectSoundCaptureEnumerateA},
     {"dsound.dll", "#12", f_DirectSoundCaptureCreate8},
+    // FMOD 3.75 looks these up by name with GetProcAddress
+    {"dsound.dll", "DirectSoundEnumerateA", f_DirectSoundEnumerateA},
+    {"dsound.dll", "DirectSoundCaptureEnumerateA", f_DirectSoundCaptureEnumerateA},
+    {"dsound.dll", "DirectSoundCaptureCreate8", f_DirectSoundCaptureCreate8},
     W(WSAStartup), W(WSACleanup), W(WSAGetLastError), W(socket), W(closesocket), W(bind), W(connect), W(listen),
     W(accept), W(send), W(recv), W(sendto), W(recvfrom), W(ioctlsocket), W(setsockopt), W(getsockopt),
     W(getsockname), W(shutdown), W(select), W(__WSAFDIsSet), W(gethostname), W(gethostbyname), W(inet_addr),
