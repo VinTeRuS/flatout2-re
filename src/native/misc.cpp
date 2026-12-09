@@ -4,6 +4,8 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <ctime>
+#include <mutex>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -100,7 +102,44 @@ F(SetupDiGetDeviceRegistryPropertyA) { Return(c, 0, 7); }
 F(SetupDiGetDeviceInterfaceAlias) { Return(c, 0, 4); }
 F(SetupDiDestroyDeviceInfoList) { Return(c, 1, 1); }
 // One Ethernet adapter. The game only reads the MAC (a machine id for LAN play), so peers need distinct ones:
-// FO2RE_MAC=aa:bb:cc:dd:ee:ff, else a locally administered address derived from the host name.
+// FO2RE_MAC=aa:bb:cc:dd:ee:ff, else a random locally administered address made once and kept in fo2re.mac next to
+// fo2re.ini (the host name is the same on every phone).
+static void PersistentMac(uint8_t mac[6]) {
+    unsigned m[6];
+    const char* env = getenv("FO2RE_MAC");
+    if (env && sscanf(env, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) == 6) {
+        for (int i = 0; i < 6; ++i) mac[i] = uint8_t(m[i]);
+        return;
+    }
+    static std::mutex mu;
+    static bool have = false;
+    static uint8_t cached[6];
+    std::lock_guard<std::mutex> lock(mu);
+    if (!have) {
+        std::string path = DataPath("fo2re.mac");
+        bool ok = false;
+        if (FILE* f = fopen(path.c_str(), "r")) {
+            ok = fscanf(f, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) == 6;
+            fclose(f);
+            for (int i = 0; ok && i < 6; ++i) cached[i] = uint8_t(m[i]);
+        }
+        if (!ok) {
+            FILE* r = fopen("/dev/urandom", "rb");
+            if (!r || fread(cached, 1, 6, r) != 6) {
+                uint64_t t = uint64_t(time(nullptr)) * 6364136223846793005ull + uint64_t(getpid());
+                for (int i = 0; i < 6; ++i) cached[i] = uint8_t(t >> (8 * i));
+            }
+            if (r) fclose(r);
+            cached[0] = uint8_t((cached[0] & 0xfc) | 0x02);  // locally administered, unicast
+            if (FILE* f = fopen(path.c_str(), "w")) {
+                fprintf(f, "%02x:%02x:%02x:%02x:%02x:%02x\n", cached[0], cached[1], cached[2], cached[3], cached[4], cached[5]);
+                fclose(f);
+            }
+        }
+        have = true;
+    }
+    memcpy(mac, cached, 6);
+}
 F(GetAdaptersInfo) {
     if (getenv("FO2RE_TRACE_NET")) Log("net: GetAdaptersInfo called");
     uint32_t buf = Arg(c, 0), lenp = Arg(c, 1);
@@ -109,19 +148,8 @@ F(GetAdaptersInfo) {
         Return(c, 111, 2);  // ERROR_BUFFER_OVERFLOW
         return;
     }
-    uint8_t mac[6] = {0x02, 0, 0, 0, 0, 0};
-    unsigned m[6];
-    const char* env = getenv("FO2RE_MAC");
-    if (env && sscanf(env, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) == 6) {
-        for (int i = 0; i < 6; ++i) mac[i] = uint8_t(m[i]);
-    } else {
-        char host[128] = "";
-        gethostname(host, sizeof(host));
-        uint32_t h = 2166136261u;
-        for (const char* p = host; *p; ++p) h = (h ^ uint8_t(*p)) * 16777619u;
-        for (int i = 0; i < 4; ++i) mac[2 + i] = uint8_t(h >> (8 * i));
-        mac[1] = 0x4f;
-    }
+    uint8_t mac[6];
+    PersistentMac(mac);
     for (uint32_t o = 0; o < 640; o += 4) W32(buf + o, 0);
     strcpy(Ptr<char>(buf + 8), "{00000000-0000-0000-0000-000000000000}");
     strcpy(Ptr<char>(buf + 0x10c), "Ethernet");

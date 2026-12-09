@@ -144,6 +144,10 @@ extern const char* g_data_dir;  // Android: the app's external files folder; nul
 // ---- settings (config.cpp): fo2re.ini, overridden by FO2RE_<KEY> environment variables ----
 std::string Setting(const char* key, const char* def);
 int SettingInt(const char* key, int def);
+// A file next to fo2re.ini (the app's files folder on Android, the working directory elsewhere).
+std::string DataPath(const char* name);
+// Online room: starts the FO2RE_ROOM_HOST / FO2RE_ROOM_JOIN test hooks (room_jni.cpp).
+void RoomEnvInit();
 
 // Android performance hints (perf_hint.cpp): frame budget and per-frame work for the system's CPU clocking.
 void PerfHintStart(int fps_target);

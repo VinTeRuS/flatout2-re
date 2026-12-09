@@ -89,3 +89,18 @@ i.e. the address list from `gethostbyname(gethostname())`, as a private address.
    (defaults as shown), so a tunnel may remap them per player if needed (both ends must agree on BroadcastPort).
 5. Timing: the receive worker wakes every <= 20 ms; the tunnel's added latency/jitter directly shows up in the
    ~30 Hz stream.
+
+## Online rooms (virtual LAN) in the host
+
+While a room is connected (vlan state CONNECTED, src/native/vlan) the game's UDP sockets go through the vlan
+(winext.cpp). The decision is lazy and per operation: `bind` on a UDP socket records the port; if the room is up it
+becomes a `vlan_udp_bind` handle (the real port is not taken), if not it is a real bind and the socket switches to
+the vlan on its next send/receive once a room comes up. So the order "open room / enter the game's LAN menu" does
+not matter. Without a room everything stays on real sockets. Sends to 10.77.x.y or 255.255.255.255 use
+`vlan_udp_sendto` (anything else: WSAENETUNREACH); receives come from `vlan_udp_recvfrom` with the real 10.77.x.y
+source. Waiting: overlapped receives and `select` check `vlan_ready` and block in `vlan_wait` in <= 5 ms slices
+(no spin; the slice keeps events set by other threads responsive). `gethostname` returns "fo2re-room" and
+`gethostbyname` of it (or the real own name) returns the vlan address while a room is up. The MAC for GetAdaptersInfo
+is random, made once and kept in `fo2re.mac` next to fo2re.ini (FO2RE_MAC overrides). Desktop test hooks:
+FO2RE_ROOM_HOST=1 (+ FO2RE_ROOM_AUTOAPPROVE=1), FO2RE_ROOM_JOIN=CODE; second instance: `INST=2 tools/dbg.sh ...`
+(native_run2 + a game2 tree, see tools/dbg.sh).

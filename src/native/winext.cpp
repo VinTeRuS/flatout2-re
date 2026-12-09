@@ -22,6 +22,7 @@
 #include <cwctype>
 #include <ctime>
 
+#include "vlan/vlan.h"
 #include "win.h"
 
 namespace native {
@@ -466,6 +467,7 @@ static std::string HexHead(uint32_t addr, size_t n) {
 }
 
 // FO2RE_TRACE_NET=1: log the guest's Winsock traffic (addresses, sizes) for LAN tunnelling work.
+static const char* const kRoomHost = "fo2re-room";
 static bool NetTrace() {
     static const bool on = getenv("FO2RE_TRACE_NET") != nullptr;
     return on;
@@ -516,6 +518,66 @@ uint32_t SockResult(Ctx* c, long r, int args) {
     return 1;
 }
 
+// ---- virtual LAN routing ----
+// While a room is connected (vlan state CONNECTED) every bound UDP socket of the game goes through the vlan instead
+// of the real network: bind -> vlan_udp_bind, sends to 10.77.x.y / broadcast -> vlan_udp_sendto, receives come from
+// vlan_udp_recvfrom with the 10.77.x.y source. The decision is lazy and per operation: a UDP socket that was bound
+// before the room came up (real bind) switches over on its next use, so the order "open room / open LAN menu" does
+// not matter. The real fd stays open as a placeholder (fd numbers, SO_BROADCAST/FIONBIO calls still work). Without a
+// room nothing changes and real LAN works as before.
+struct VSock {
+    bool dgram = false, bound = false, virt = false;
+    uint16_t port = 0;
+    int vh = -1;
+};
+static std::mutex g_vs_mu;
+static std::map<int, VSock> g_vs;
+static bool RoomUp() { return vlan_status().state == VLAN_CONNECTED; }
+// vlan handle of a routed socket; -1 = a real socket; -2 = routed, but the room is down right now
+static int VHandle(int fd) {
+    std::lock_guard<std::mutex> lock(g_vs_mu);
+    auto it = g_vs.find(fd);
+    if (it == g_vs.end() || !it->second.dgram || !it->second.bound) return -1;
+    VSock& v = it->second;
+    if (!RoomUp()) return v.virt ? -2 : -1;
+    v.virt = true;
+    if (v.vh < 0 || (vlan_ready(v.vh) & VLAN_ERR)) {
+        v.vh = vlan_udp_bind(v.port);
+        if (NetTrace()) Log("net: socket %d routed to the vlan, port %u -> handle %d", fd, v.port, v.vh);
+    }
+    return v.vh >= 0 ? v.vh : -2;
+}
+static void VFill(uint32_t sa, uint32_t ip, uint16_t port) {
+    if (!sa) return;
+    for (uint32_t o = 0; o < 16; o += 4) W32(sa + o, 0);
+    W16(sa, 2);
+    W16(sa + 2, __builtin_bswap16(port));
+    W32(sa + 4, __builtin_bswap32(ip));
+}
+static long VSend(int vh, const void* data, size_t len, uint32_t to) {
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    if (!to || uint16_t(R32(to) & 0xffff) != 2) { errno = EINVAL; return -1; }
+    ip = __builtin_bswap32(R32(to + 4));
+    port = __builtin_bswap16(uint16_t(R32(to) >> 16));
+    if (vh < 0) { errno = ENETDOWN; return -1; }
+    if (ip != 0xffffffffu && (ip >> 16) != 0x0a4d) { errno = ENETUNREACH; return -1; }
+    int r = vlan_udp_sendto(vh, ip, port, data, len);
+    if (r < 0) { errno = EWOULDBLOCK; return -1; }
+    return long(len);
+}
+static long VRecv(int vh, uint32_t buf, uint32_t len, uint32_t from, uint32_t fromlen) {
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    if (vh < 0) { errno = EWOULDBLOCK; return -1; }  // room down: nothing arrives, the receive stays pending
+    int r = vlan_udp_recvfrom(vh, Ptr<void>(buf), len, &ip, &port);
+    if (r == VLAN_WOULDBLOCK) { errno = EWOULDBLOCK; return -1; }
+    if (r < 0) { errno = ENETDOWN; return -1; }
+    VFill(from, ip, port);
+    if (from && fromlen) W32(fromlen, 16);
+    return r;
+}
+
 F(WSAStartup) {
     uint32_t d = Arg(c, 1);
     if (d) {
@@ -538,15 +600,46 @@ F(socket) {
         int one = 1;
         ::setsockopt(int(r), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     }
+    if (r >= 0) {
+        std::lock_guard<std::mutex> lock(g_vs_mu);
+        g_vs[int(r)] = VSock{type == 2};
+    }
     if (NetTrace()) Log("net: socket(af %u, type %d, proto %d) = %ld", Arg(c, 0), type, proto, r);
     SockResult(c, r, 3);
 }
 static void DropPending(int fd);
 F(closesocket) {
     DropPending(int(Arg(c, 0)));
+    {
+        std::lock_guard<std::mutex> lock(g_vs_mu);
+        auto it = g_vs.find(int(Arg(c, 0)));
+        if (it != g_vs.end()) {
+            if (it->second.vh >= 0) vlan_close(it->second.vh);
+            g_vs.erase(it);
+        }
+    }
     SockResult(c, ::close(int(Arg(c, 0))), 1);
 }
 F(bind) {
+    if (Arg(c, 2) >= 8 && uint16_t(R32(Arg(c, 1)) & 0xffff) == 2) {
+        bool dgram = false;
+        {
+            std::lock_guard<std::mutex> lock(g_vs_mu);
+            auto it = g_vs.find(int(Arg(c, 0)));
+            if (it != g_vs.end() && it->second.dgram) {
+                dgram = true;
+                it->second.bound = true;
+                it->second.port = __builtin_bswap16(uint16_t(R32(Arg(c, 1)) >> 16));
+            }
+        }
+        if (dgram && RoomUp()) {  // routed socket: the real port is not taken
+            int vh = VHandle(int(Arg(c, 0)));
+            if (NetTrace()) { char b[48]; Log("net: bind(%u, %s) = vlan handle %d", Arg(c, 0), SockAddrStr(Arg(c, 1), b, 48), vh); }
+            if (vh < 0) { t_wsa_error = 10048; Return(c, 0xffffffffu, 3); return; }
+            Return(c, 0, 3);
+            return;
+        }
+    }
     long r = ::bind(int(Arg(c, 0)), Ptr<sockaddr>(Arg(c, 1)), socklen_t(Arg(c, 2)));
     if (NetTrace()) { char b[48]; Log("net: bind(%u, %s) = %ld", Arg(c, 0), SockAddrStr(Arg(c, 1), b, 48), r); }
     SockResult(c, r, 3);
@@ -579,12 +672,24 @@ F(recv) {
     SockResult(c, r, 4);
 }
 F(sendto) {
+    if (int vh = VHandle(int(Arg(c, 0))); vh != -1) {
+        long r = VSend(vh, Ptr<void>(Arg(c, 1)), Arg(c, 2), Arg(c, 4));
+        if (NetTrace()) { char b[48]; Log("net: vlan sendto(%u, %u bytes, %s) = %ld", Arg(c, 0), Arg(c, 2), SockAddrStr(Arg(c, 4), b, 48), r); }
+        SockResult(c, r, 6);
+        return;
+    }
     long r = ::sendto(int(Arg(c, 0)), Ptr<void>(Arg(c, 1)), Arg(c, 2), MSG_NOSIGNAL, Ptr<sockaddr>(Arg(c, 4)),
                       socklen_t(Arg(c, 5)));
     if (NetTrace()) { char b[48]; Log("net: sendto(%u, %u bytes, %s) = %ld [%s]", Arg(c, 0), Arg(c, 2), SockAddrStr(Arg(c, 4), b, 48), r, HexHead(Arg(c, 1), Arg(c, 2)).c_str()); }
     SockResult(c, r, 6);
 }
 F(recvfrom) {
+    if (int vh = VHandle(int(Arg(c, 0))); vh != -1) {
+        long r = VRecv(vh, Arg(c, 1), Arg(c, 2), Arg(c, 4), Arg(c, 5));
+        if (NetTrace() && r > 0) { char b[48]; Log("net: vlan recvfrom(%u) = %ld from %s", Arg(c, 0), r, SockAddrStr(Arg(c, 4), b, 48)); }
+        SockResult(c, r, 6);
+        return;
+    }
     socklen_t len = Arg(c, 5) ? socklen_t(R32(Arg(c, 5))) : 0;
     long r = ::recvfrom(int(Arg(c, 0)), Ptr<void>(Arg(c, 1)), Arg(c, 2), int(Arg(c, 3)) & 2, Ptr<sockaddr>(Arg(c, 4)),
                         Arg(c, 5) ? &len : nullptr);
@@ -658,6 +763,14 @@ F(getsockopt) {
     SockResult(c, r, 5);
 }
 F(getsockname) {
+    if (int vh = VHandle(int(Arg(c, 0))); vh != -1) {
+        uint16_t port;
+        { std::lock_guard<std::mutex> lock(g_vs_mu); port = g_vs[int(Arg(c, 0))].port; }
+        VFill(Arg(c, 1), vlan_self_ip(), port);
+        W32(Arg(c, 2), 16);
+        Return(c, 0, 3);
+        return;
+    }
     socklen_t len = socklen_t(R32(Arg(c, 2)));
     long r = ::getsockname(int(Arg(c, 0)), Ptr<sockaddr>(Arg(c, 1)), &len);
     if (r == 0) W32(Arg(c, 2), len);
@@ -671,18 +784,58 @@ F(select) {
         short events;
     } sets[3] = {{Arg(c, 1), POLLIN}, {Arg(c, 2), POLLOUT}, {Arg(c, 3), POLLPRI}};
     std::vector<pollfd> fds;
+    std::vector<int> vhs;  // vlan handle per entry of fds (-1 real; the pollfd of a routed socket is not polled)
+    bool anyVirt = false, anyReal = false;
     for (auto& s : sets) {
         if (!s.addr) continue;
         uint32_t n = R32(s.addr);
-        for (uint32_t i = 0; i < n && i < 64; ++i) fds.push_back({int(R32(s.addr + 4 + 4 * i)), s.events, 0});
+        for (uint32_t i = 0; i < n && i < 64; ++i) {
+            int fd = int(R32(s.addr + 4 + 4 * i));
+            int vh = VHandle(fd);
+            vhs.push_back(vh == -1 ? -1 : (vh < 0 ? -2 : vh));
+            (vh == -1 ? anyReal : anyVirt) = true;
+            fds.push_back({fd, s.events, 0});
+        }
     }
     int timeout = -1;
     if (Arg(c, 4)) timeout = int(int32_t(R32(Arg(c, 4))) * 1000 + int32_t(R32(Arg(c, 4) + 4)) / 1000);
     int r = 0;
     if (fds.empty()) {
         if (timeout > 0) usleep(useconds_t(timeout) * 1000);
-    } else {
+    } else if (!anyVirt) {
         r = ::poll(fds.data(), fds.size(), timeout);
+    } else {
+        // routed (vlan) sockets: poll the real ones without blocking, ask the vlan for the others, and wait in
+        // short slices (vlan_wait wakes at once on traffic; no busy spin)
+        auto start = std::chrono::steady_clock::now();
+        for (;;) {
+            std::vector<pollfd> real;
+            for (size_t k = 0; k < fds.size(); ++k) {
+                fds[k].revents = 0;
+                if (vhs[k] == -1) real.push_back(fds[k]);
+            }
+            if (!real.empty()) ::poll(real.data(), real.size(), 0);
+            size_t ri = 0;
+            r = 0;
+            for (size_t k = 0; k < fds.size(); ++k) {
+                if (vhs[k] == -1) {
+                    fds[k].revents = real[ri++].revents;
+                } else if (vhs[k] == -2) {
+                    fds[k].revents = POLLERR;
+                } else {
+                    uint32_t rd = vlan_ready(vhs[k]);
+                    if (fds[k].events == POLLIN && (rd & (VLAN_READ | VLAN_ERR))) fds[k].revents = POLLIN;
+                    if (fds[k].events == POLLOUT && (rd & VLAN_WRITE)) fds[k].revents = POLLOUT;
+                }
+                if (fds[k].revents) ++r;
+            }
+            if (r > 0) break;
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+            if (timeout >= 0 && ms >= timeout) break;
+            int slice = timeout < 0 ? 5 : int(std::min<int64_t>(5, timeout - ms));
+            if (anyReal) usleep(2000);
+            else vlan_wait(slice);
+        }
     }
     if (r < 0) {
         SockResult(c, -1, 5);
@@ -712,7 +865,8 @@ F(__WSAFDIsSet) {
 }
 F(gethostname) {
     char buf[256];
-    if (::gethostname(buf, sizeof(buf)) != 0) strcpy(buf, "localhost");
+    if (RoomUp()) strcpy(buf, kRoomHost);  // the game resolves this name to learn its own address
+    else if (::gethostname(buf, sizeof(buf)) != 0) strcpy(buf, "localhost");
     if (NetTrace()) Log("net: gethostname = %s", buf);
     PutString(Arg(c, 0), Arg(c, 1), buf);
     Return(c, 0, 2);
@@ -721,6 +875,27 @@ F(gethostbyname) {
     if (NetTrace()) Log("net: gethostbyname(%s)", Str(Arg(c, 0)));
     struct addrinfo hints = {}, *res = nullptr;
     hints.ai_family = AF_INET;
+    uint32_t roomIp = RoomUp() ? vlan_self_ip() : 0;
+    char own[256] = "";
+    ::gethostname(own, sizeof(own));
+    if (roomIp && (!strcmp(Str(Arg(c, 0)), kRoomHost) || !strcmp(Str(Arg(c, 0)), own))) {
+        // own name while a room is up: the virtual address (the game drops 127.0.0.1)
+        static thread_local uint32_t rblock = 0;
+        if (!rblock) rblock = HeapAlloc(128);
+        uint32_t b = rblock;
+        W32(b, b + 32);
+        W32(b + 4, b + 24);
+        W16(b + 8, 2);
+        W16(b + 10, 4);
+        W32(b + 12, b + 16);
+        W32(b + 16, b + 28);
+        W32(b + 20, 0);
+        W32(b + 24, 0);
+        W32(b + 28, __builtin_bswap32(roomIp));
+        strcpy(Str(b + 32), kRoomHost);
+        Return(c, b, 1);
+        return;
+    }
     if (getaddrinfo(Str(Arg(c, 0)), nullptr, &hints, &res) != 0 || !res) {
         t_wsa_error = 11001;  // WSAHOST_NOT_FOUND
         Return(c, 0, 1);
@@ -775,6 +950,14 @@ static std::mutex g_pend_mutex;
 static std::map<uint32_t, PendingRecv> g_pending;  // by guest OVERLAPPED address
 
 static long RecvInto(PendingRecv& p) {
+    if (int vh = VHandle(p.fd); vh != -1) {
+        long r = VRecv(vh, p.buf, p.len, p.from, p.fromlen);
+        if (r > 0 && NetTrace()) {
+            char b[48];
+            Log("net: overlapped vlan recvfrom(%d) = %ld from %s [%s]", p.fd, r, SockAddrStr(p.from, b, 48), HexHead(p.buf, size_t(r)).c_str());
+        }
+        return r;
+    }
     socklen_t fl = p.fromlen ? socklen_t(R32(p.fromlen)) : 0;
     long r = ::recvfrom(p.fd, Ptr<void>(p.buf), p.len, MSG_DONTWAIT, p.from ? Ptr<sockaddr>(p.from) : nullptr, p.fromlen ? &fl : nullptr);
     if (r >= 0 && p.fromlen) W32(p.fromlen, fl);
@@ -801,7 +984,9 @@ F(WSASendTo) {
         uint32_t len = R32(Arg(c, 1) + 8 * i), p = R32(Arg(c, 1) + 8 * i + 4);
         data.append(Ptr<char>(p), len);
     }
-    long r = ::sendto(int(Arg(c, 0)), data.data(), data.size(), MSG_NOSIGNAL, Ptr<sockaddr>(Arg(c, 5)), socklen_t(Arg(c, 6)));
+    int vh = VHandle(int(Arg(c, 0)));
+    long r = vh != -1 ? VSend(vh, data.data(), data.size(), Arg(c, 5))
+                      : ::sendto(int(Arg(c, 0)), data.data(), data.size(), MSG_NOSIGNAL, Ptr<sockaddr>(Arg(c, 5)), socklen_t(Arg(c, 6)));
     if (NetTrace()) {
         char b[48], h[100] = "";
         for (size_t i = 0; i < data.size() && i < 40; ++i) snprintf(h + 2 * i, 4, "%02x", uint8_t(data[i]));
@@ -837,17 +1022,32 @@ F(WSAWaitForMultipleEvents) {
     if (NetTrace()) { static std::atomic<int> k{0}; if (k++ < 5) Log("net: WSAWaitForMultipleEvents(%u events, timeout %u)", n, timeout); }
     auto start = std::chrono::steady_clock::now();
     for (;;) {
+        bool virt = false, real = false;
         {
             std::lock_guard<std::mutex> lock(g_pend_mutex);
             std::vector<pollfd> fds;
             std::vector<uint32_t> keys;
             for (auto& [ov, p] : g_pending) {
+                if (!p.done && VHandle(p.fd) != -1) {
+                    bool w = false;
+                    for (uint32_t i = 0; i < n; ++i) w |= R32(handles + 4 * i) == p.event;
+                    if (!w) continue;
+                    virt = true;
+                    long r = RecvInto(p);
+                    if (r < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) continue;
+                    p.done = true;
+                    p.bytes = r;
+                    p.err = r < 0 ? WsaError(errno) : 0;
+                    SignalEventHandle(p.event);
+                    continue;
+                }
                 if (p.done) continue;
                 bool wanted = false;
                 for (uint32_t i = 0; i < n; ++i) wanted |= R32(handles + 4 * i) == p.event;
                 if (!wanted) continue;
                 fds.push_back({p.fd, POLLIN, 0});
                 keys.push_back(ov);
+                real = true;
             }
             if (!fds.empty()) {
                 ::poll(fds.data(), fds.size(), 0);
@@ -870,7 +1070,10 @@ F(WSAWaitForMultipleEvents) {
             }
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
         if (timeout != 0xffffffffu && uint64_t(ms) >= timeout) break;
-        usleep(2000);
+        // routed sockets: block on the vlan (wakes at once on traffic) in <= 5 ms slices so events set by other
+        // threads (the game's wake-up event) are still seen quickly
+        if (virt && !real) vlan_wait(timeout == 0xffffffffu ? 5 : int(std::min<uint64_t>(5, timeout - uint64_t(ms))));
+        else usleep(2000);
     }
     Return(c, 0x102, 5);  // WSA_WAIT_TIMEOUT
 }

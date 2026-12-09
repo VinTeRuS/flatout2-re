@@ -191,7 +191,7 @@ public class TouchControls extends View implements SensorEventListener {
     private static final int[] DEFAULTS = {1, 1, 0, 1, 2, 1, 0};
     private boolean panelOpen = false, restartNeeded = false;
     private final RectF panel = new RectF(), restartRect = new RectF(), closeRect = new RectF(),
-            layoutRect = new RectF();
+            layoutRect = new RectF(), roomRect = new RectF();
 
     // ---- layout editor ----
     private boolean editing = false;
@@ -251,6 +251,7 @@ public class TouchControls extends View implements SensorEventListener {
         }
         loadLayout();
         applyUiSettings();
+        if (context instanceof Activity) RoomUi.attach((Activity) context);
         text.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         text.setTextAlign(Paint.Align.CENTER);
         edge.setStyle(Paint.Style.STROKE);
@@ -655,6 +656,11 @@ public class TouchControls extends View implements SensorEventListener {
             startEditing();
             return;
         }
+        if (roomRect.contains(x, y)) {
+            panelOpen = false;
+            if (getContext() instanceof Activity) RoomUi.open((Activity) getContext());
+            return;
+        }
         if (supportRect.contains(x, y)) {
             SetupActivity.openSupport(getContext());
             return;
@@ -889,19 +895,21 @@ public class TouchControls extends View implements SensorEventListener {
             c.drawLine(colLeft, y + rowH / 2, colRight, y + rowH / 2, edge);
         }
         text.setTextAlign(Paint.Align.CENTER);
-        float by = panel.bottom - 36 * density, pillW = 150 * density, gap = 12 * density;
+        float by = panel.bottom - 36 * density, pillW = 120 * density, gap = 10 * density;
         float cx = panel.centerX();
-        layoutRect.set(cx - pillW * 1.5f - gap, by - 18 * density, cx - pillW * 0.5f - gap, by + 18 * density);
+        layoutRect.set(cx - pillW * 2f - gap * 1.5f, by - 18 * density, cx - pillW - gap * 1.5f, by + 18 * density);
         drawPill(c, layoutRect, "РАСКЛАДКА", false);
-        closeRect.set(cx + pillW * 0.5f + gap, by - 18 * density, cx + pillW * 1.5f + gap, by + 18 * density);
+        roomRect.set(cx - pillW - gap * 0.5f, by - 18 * density, cx - gap * 0.5f, by + 18 * density);
+        drawPill(c, roomRect, "ONLINE ROOM", false);
+        closeRect.set(cx + pillW + gap * 1.5f, by - 18 * density, cx + pillW * 2f + gap * 1.5f, by + 18 * density);
         drawPill(c, closeRect, "ЗАКРЫТЬ", false);
-        restartRect.set(cx - pillW * 0.5f, by - 18 * density, cx + pillW * 0.5f, by + 18 * density);
+        restartRect.set(cx + gap * 0.5f, by - 18 * density, cx + pillW + gap * 0.5f, by + 18 * density);
         if (restartNeeded) {
             drawPill(c, restartRect, "RESTART", true);
         } else {
             text.setTextSize(11 * density);
             text.setColor(0xffa0a0a0);
-            c.drawText("* применяется после перезапуска", restartRect.centerX(), by + 4 * density, text);
+            c.drawText("* после перезапуска", restartRect.centerX(), by + 4 * density, text);
         }
     }
 

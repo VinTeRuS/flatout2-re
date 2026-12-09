@@ -51,6 +51,10 @@ LDFLAGS += -L$(TURNIP)/lib -ladrenotools -llinkernsbypass -ldl \
 EXTRA := $(OUT)/libturnipprobe.so
 endif
 BINARY := libmain.so
+# vlan wants getrandom() (declared from API 28; minSdk is 26): headers of API 29, the call goes to fo2re_getrandom
+# (room_jni.cpp, a raw syscall).
+VLAN_CXX = $(TOOLCHAIN)/$(subst android26,android29,$(TRIPLE))-clang++
+VLAN_FLAGS := -Dgetrandom=fo2re_getrandom
 else
 CXX ?= g++
 CC ?= gcc
@@ -81,11 +85,17 @@ endif
 
 SRCS := main.cpp memory.cpp loader.cpp imports.cpp runtime.cpp thread.cpp kernel32.cpp msvcrt.cpp user32.cpp \
         advapi32.cpp misc.cpp d3d9.cpp input.cpp dinput.cpp gamepad.cpp config.cpp watchdog.cpp vulkan_driver.cpp \
-        perf_hint.cpp stubs.cpp dsound.cpp profiler.cpp winext.cpp fo2_imports.cpp debug.cpp
+        perf_hint.cpp stubs.cpp dsound.cpp profiler.cpp winext.cpp fo2_imports.cpp debug.cpp room_jni.cpp
+# Virtual LAN (online rooms) and its crypto library; compiled with the vlan sources' own warning level.
+VLAN_SRCS := vlan.cpp vlan_crypto.cpp vlan_mqtt.cpp
+MONOCYPHER := ../../third_party/monocypher/monocypher.c
+VLAN_CXX ?= $(CXX)
+VLAN_FLAGS ?=
+VLAN_OBJS := $(VLAN_SRCS:%.cpp=$(OUT)/vlan/%.o) $(OUT)/vlan/monocypher.o
 EXTRA_IMAGES := d3dx9_30
 GEN := $(wildcard $(RECOMP_DIR)/*.c)
 GENX := $(foreach i,$(EXTRA_IMAGES),$(wildcard ../../build/recomp/$(i)/*.c))
-OBJS = $(SRCS:%.cpp=$(OUT)/%.o) $(GEN:$(RECOMP_DIR)/%.c=$(OUT)/gen/%.o) $(patsubst ../../build/recomp/%.c,$(OUT)/genx/%.o,$(GENX))
+OBJS = $(SRCS:%.cpp=$(OUT)/%.o) $(VLAN_OBJS) $(GEN:$(RECOMP_DIR)/%.c=$(OUT)/gen/%.o) $(patsubst ../../build/recomp/%.c,$(OUT)/genx/%.o,$(GENX))
 
 all: $(OUT)/$(BINARY) $(EXTRA)
 
@@ -100,6 +110,14 @@ $(OUT)/$(BINARY): $(OBJS)
 $(OUT)/%.o: %.cpp guest.h win.h turnip_load.h $(RUNTIME)/runtime.h d3d9_gen.inc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+$(OUT)/vlan/%.o: vlan/%.cpp vlan/vlan.h vlan/vlan_crypto.h vlan/vlan_mqtt.h vlan/vlan_parse.h
+	@mkdir -p $(dir $@)
+	$(VLAN_CXX) -std=c++17 -O2 -Wall -Wextra -pthread $(TARGET_FLAGS) $(VLAN_FLAGS) -c -o $@ $<
+
+$(OUT)/vlan/monocypher.o: $(MONOCYPHER)
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -Wall -Wextra $(TARGET_FLAGS) -c -o $@ $<
 
 $(OUT)/gen/%.o: $(RECOMP_DIR)/%.c $(RUNTIME)/runtime.h $(RUNTIME)/runtime_fp.h $(RUNTIME)/runtime_simd.h
 	@mkdir -p $(dir $@)

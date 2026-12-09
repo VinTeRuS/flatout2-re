@@ -46,6 +46,15 @@ std::map<std::string, std::string> Load() {
 
 }  // namespace
 
+std::string DataPath(const char* name) {
+#ifdef __ANDROID__
+    const char* base = getenv("FO2RE_DATA_DIR");
+    return std::string(base ? base : ".") + "/" + name;
+#else
+    return name;
+#endif
+}
+
 std::string Setting(const char* key, const char* def) {
     std::string env = "FO2RE_";
     for (const char* k = key; *k; ++k) env += char(toupper((unsigned char)*k));
