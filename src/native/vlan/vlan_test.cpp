@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <poll.h>
+#include <unistd.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,6 +33,30 @@ static void printMembers() {
     std::fflush(stdout);
 }
 
+static bool optApprove = false, optDeny = false, optExpectKick = false, optExpectReject = false;
+static int optKickAfter = -1;
+
+// host: approve join requests (auto with --approve, refused with --deny, otherwise ask on stdin)
+static void handleJoinRequests() {
+    VlanPendingJoin pj[4];
+    int n = vlan_pending_joins(pj, 4);
+    for (int i = 0; i < n; i++) {
+        bool yes;
+        if (optApprove || optDeny) yes = optApprove;
+        else {
+            std::printf("join request %08x tag %s - approve? [y/N] ", pj[i].id, pj[i].tag);
+            std::fflush(stdout);
+            pollfd pf{0, POLLIN, 0};
+            if (poll(&pf, 1, 100) <= 0) return;
+            char line[16] = {0};
+            if (!std::fgets(line, sizeof line, stdin)) return;
+            yes = line[0] == 'y' || line[0] == 'Y';
+        }
+        std::printf("%s join %08x (tag %s)\n", yes ? "approve" : "reject", pj[i].id, pj[i].tag);
+        vlan_approve(pj[i].id, yes);
+    }
+}
+
 static int doHost(bool relay, int secs) {
     vlan_set_force_relay(relay);
     std::string code;
@@ -43,11 +69,21 @@ static int doHost(bool relay, int secs) {
     std::fflush(stdout);
     int u = vlan_udp_bind(7777), l = vlan_tcp_listen(7778);
     std::vector<int> conns;
-    double end = now() + secs, nextPrint = 0;
+    double end = now() + secs, nextPrint = 0, kickAt = 0;
+    bool kicked = false;
     uint8_t buf[2048];
     while (now() < end) {
         uint32_t ip; uint16_t port;
         int n;
+        handleJoinRequests();
+        if (optKickAfter >= 0 && !kicked) {
+            VlanMember mm[VLAN_MAX_MEMBERS];
+            int cnt = vlan_members(mm, VLAN_MAX_MEMBERS);
+            if (cnt > 1 && kickAt == 0) kickAt = now() + optKickAfter;
+            if (kickAt && now() >= kickAt) {
+                for (int i = 0; i < cnt; i++) if (!mm[i].is_self) { std::printf("kicking %s: %s\n", ipstr(mm[i].ip).c_str(), vlan_kick(mm[i].ip) ? "ok" : "failed"); kicked = true; break; }
+            }
+        }
         while ((n = vlan_udp_recvfrom(u, buf, sizeof buf, &ip, &port)) >= 0) {
             std::printf("udp %d bytes from %s:%u\n", n, ipstr(ip).c_str(), port);
             std::string r = "echo:" + std::string((char*)buf, n);
@@ -79,7 +115,23 @@ static int doJoin(const std::string& code, bool relay) {
     if (std::getenv("VLT_HOLD")) { /* keep the member alive for mesh tests */ }
     if (!vlan_join(code)) { std::printf("bad code\n"); return 1; }
     double t0 = now();
-    if (!waitConnected(35)) { std::printf("FAIL: join timed out\n"); vlan_leave(); return 1; }
+    if (optExpectReject) {
+        double e = now() + 40;
+        while (now() < e && vlan_status().state == VLAN_CONNECTING) vlan_wait(100);
+        VlanStatus st = vlan_status();
+        check(st.state == VLAN_FAILED && !std::strcmp(st.info, "rejected by host"), "join rejected by host");
+        vlan_leave();
+        std::printf(fails ? "RESULT FAIL\n" : "RESULT OK\n");
+        return fails ? 1 : 0;
+    }
+    bool shown = false;
+    for (double e = now() + 70; now() < e;) {
+        VlanStatus st = vlan_status();
+        if (st.waiting && !shown) { std::printf("waiting for host approval, my tag %s\n", st.tag); shown = true; }
+        if (st.state != VLAN_CONNECTING) break;
+        vlan_wait(100);
+    }
+    if (vlan_status().state != VLAN_CONNECTED) { std::printf("FAIL: join: %s\n", vlan_status().info); vlan_leave(); return 1; }
     std::printf("joined in %.2fs, self %s\n", now() - t0, ipstr(vlan_self_ip()).c_str());
     // wait for a live path to the host
     uint32_t hostIp = (10u << 24) | (77u << 16) | 1;
@@ -140,6 +192,16 @@ static int doJoin(const std::string& code, bool relay) {
     std::printf("tcp: %zu bytes echoed in %.2fs (%.0f KB/s each way)\n", in.size(), dt, in.size() / 1024.0 / dt);
     vlan_close(s);
     printMembers();
+    if (optExpectKick) {
+        double e = now() + 40;
+        while (now() < e && vlan_status().state == VLAN_CONNECTED) vlan_wait(100);
+        VlanStatus st = vlan_status();
+        check(st.state == VLAN_KICKED, "kicked by host");
+        check(vlan_udp_sendto(u, hostIp, 7777, "x", 1) == VLAN_ERROR, "no sending after kick");
+        vlan_leave();
+        std::printf(fails ? "RESULT FAIL\n" : "RESULT OK\n");
+        return fails ? 1 : 0;
+    }
     vlan_leave();
     std::printf(fails ? "RESULT FAIL\n" : "RESULT OK\n");
     return fails ? 1 : 0;
@@ -153,11 +215,16 @@ int main(int argc, char** argv) {
     std::string code;
     for (int i = 2; i < argc; i++) {
         if (!std::strcmp(argv[i], "--relay")) relay = true;
+        else if (!std::strcmp(argv[i], "--approve")) optApprove = true;
+        else if (!std::strcmp(argv[i], "--deny")) optDeny = true;
+        else if (!std::strcmp(argv[i], "--kick-after") && i + 1 < argc) optKickAfter = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--expect-kick")) optExpectKick = true;
+        else if (!std::strcmp(argv[i], "--expect-reject")) optExpectReject = true;
         else if (!std::strcmp(argv[i], "--secs") && i + 1 < argc) secs = std::atoi(argv[++i]);
         else code = argv[i];
     }
     if (argc >= 2 && !std::strcmp(argv[1], "host")) return doHost(relay, secs);
     if (argc >= 3 && !std::strcmp(argv[1], "join")) return doJoin(code, relay);
-    std::printf("usage: vlan-test host [--relay] [--secs N] | join CODE [--relay] | selftest\n");
+    std::printf("usage: vlan-test host [--relay] [--secs N] [--approve|--deny] [--kick-after S] | join CODE [--relay] [--expect-kick|--expect-reject] | selftest\n");
     return 2;
 }

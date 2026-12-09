@@ -1,6 +1,7 @@
 #include "vlan.h"
 #include "vlan_crypto.h"
 #include "vlan_mqtt.h"
+#include "vlan_parse.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -9,6 +10,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <array>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -27,68 +31,44 @@ namespace {
 const char* const BROKERS[] = {"broker.hivemq.com:1883", "broker.emqx.io:1883", "test.mosquitto.org:1883"};
 const char* const STUN_SERVERS[] = {"stun.l.google.com:19302", "stun1.l.google.com:19302", "stun.cloudflare.com:3478"};
 const char* const ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";   // 31 symbols, no 0/O/1/I/L
-constexpr int CODE_LEN = 8;                                          // 31^8 = 2^39.6
-constexpr uint32_t NET_BASE = 0x0A4D0000u;                           // 10.77.0.0
-constexpr uint32_t HOST_IP = NET_BASE | 1;
+constexpr int CODE_LEN = 8;                                          // 31^8 = 2^39.6, Argon2id protected
 constexpr size_t MAX_FRAME = 1400;                                   // largest datagram we accept
+constexpr size_t MAX_HELLO = 200;
 constexpr size_t SEG = 1000;                                         // stream segment payload
 constexpr size_t SND_CAP = 65536, RCV_CAP = 65536, WIN_MAX = 32768;
-constexpr size_t UDP_QUEUE = 256, MAX_STREAMS = 64, MAX_HANDLES = 128, BACKLOG = 16;
-constexpr double PEER_DEAD = 20.0, JOIN_TIMEOUT = 30.0, DIRECT_DEAD = 4.0;
+constexpr size_t UDP_QUEUE = 256, UDP_QUEUE_BYTES = 128 * 1024, MAX_STREAMS = 64, MAX_HANDLES = 128, BACKLOG = 16;
+constexpr size_t PEER_STREAMS = 12, MAX_PENDING = 3, MAX_BANNED = 64, MAX_OOO = 48;
+constexpr double PEER_DEAD = 20.0, JOIN_TIMEOUT = 30.0, WAIT_TIMEOUT = 75.0, APPROVE_TIMEOUT = 60.0, DIRECT_DEAD = 4.0;
+const uint8_t HELLO_AAD[11] = {'f','o','2','r','e','-','h','e','l','l','o'};
 
-enum : uint8_t { T_PING = 1, T_PONG, T_DATA, T_STREAM, T_BYE, T_JOIN = 10, T_ROSTER, T_FULL };
+enum : uint8_t { T_PING = 1, T_PONG, T_DATA, T_STREAM, T_BYE, T_KICK, T_JOIN = 10, T_ROSTER };
+enum : uint8_t { H_JOIN = 1, H_ACCEPT, H_FULL, H_WAIT, H_DENY };
 enum : uint8_t { F_SYN = 1, F_FIN = 2, F_RST = 4 };
 
-struct EP { uint32_t ip = 0; uint16_t port = 0; bool ok() const { return ip && port; } };
-
-inline void p16(std::vector<uint8_t>& b, uint16_t v) { b.push_back(uint8_t(v)); b.push_back(uint8_t(v >> 8)); }
-inline void p32(std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back(uint8_t(v >> (8 * i))); }
-inline uint16_t g16(const uint8_t* p) { return uint16_t(p[0] | p[1] << 8); }
-inline uint32_t g32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
-inline uint64_t g64(const uint8_t* p) { return uint64_t(g32(p)) | uint64_t(g32(p + 4)) << 32; }
-inline void p64(uint8_t* p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = uint8_t(v >> (8 * i)); }
-
-bool validCand(const EP& e) {
-    if (!e.ip || !e.port) return false;
-    uint32_t a = e.ip >> 24;
-    return a != 0 && a < 224;   // no multicast/reserved/broadcast
-}
-
 std::string hex32(uint32_t v) { char b[16]; std::snprintf(b, sizeof b, "%08x", v); return b; }
-
-// ------------------------------------------------------------------ room key
-struct RoomKeys { uint8_t key[32]; std::string tag; };
 
 bool normalizeCode(const std::string& in, std::string& out) {
     out.clear();
     for (char c : in) {
         if (c == '-' || c == ' ') continue;
         if (c >= 'a' && c <= 'z') c = char(c - 32);
-        if (!std::strchr(ALPHABET, c) || c == 0) return false;
+        if (c == 0 || !std::strchr(ALPHABET, c)) return false;
         out.push_back(c);
     }
     return out.size() == CODE_LEN;
 }
 
-RoomKeys deriveKeys(const std::string& code) {
-    uint8_t k[32] = {0}, nonce[12] = {0}, blk[64];
-    std::memcpy(k, code.data(), CODE_LEN);
-    std::memcpy(k + 8, "fo2re/v1", 8);
-    for (uint32_t i = 0; i < 4096; i++) {
-        chacha_block(k, i, nonce, blk);
-        std::memcpy(k, blk, 32);
-    }
-    chacha_block(k, 0xFFFF, nonce, blk);
-    RoomKeys r;
-    std::memcpy(r.key, blk, 32);
-    char t[17];
-    for (int i = 0; i < 8; i++) std::snprintf(t + 2 * i, 3, "%02x", blk[32 + i]);
-    r.tag = t;   // the room code itself never leaves the device
-    return r;
-}
-
 // ------------------------------------------------------------------ state
-struct Cands { std::vector<EP> v; };
+struct Bucket {   // token bucket; time never runs backwards
+    double tok = 0, ts = 0; bool init = false;
+    bool take(double t, double rate, double burst) {
+        if (!init) { init = true; tok = burst; ts = t; }
+        double dt = t - ts; if (dt < 0) dt = 0; if (dt > 1e6) dt = 1e6;
+        tok = std::min(burst, tok + dt * rate); ts = t;
+        if (tok >= 1.0) { tok -= 1.0; return true; }
+        return false;
+    }
+};
 
 struct Win {
     uint64_t max = 0, bits = 0;
@@ -103,21 +83,44 @@ struct Win {
     }
 };
 
+// Pairwise session: directional keys, strictly increasing send counter, replay window.
+struct Session {
+    uint8_t tx[32] = {0}, rx[32] = {0};
+    uint64_t txCtr = 0;
+    Win win;
+    Session() = default;
+    Session(const Session&) = default;
+    Session& operator=(const Session&) = default;
+    ~Session() { wipe(tx, 32); wipe(rx, 32); }
+};
+
 struct Peer {
     uint32_t id = 0, ip = 0;
+    uint8_t pk[32] = {0};
+    Session ses;
     std::vector<EP> cands;
-    EP direct;                       // learned from authenticated packets
-    double lastDirect = -1e9, lastRelay = -1e9, nextPing = 0, nextRelayPing = 0, created = 0;
+    EP direct;                       // learned from authenticated packets, same IP as a candidate
+    double lastDirect = -1e9, lastRelay = -1e9, nextPing = 0, nextRelayPing = 0, created = 0, lastAccept = -1e9;
     int rttDirect = -1, rttRelay = -1;
-    Win win;
+    Bucket rxB;
     bool directAlive(double now) const { return now - lastDirect < DIRECT_DEAD; }
     bool relayAlive(double now) const { return now - lastRelay < DIRECT_DEAD + 2; }
     bool alive(double now) const { return now - std::max(lastDirect, lastRelay) < PEER_DEAD; }
 };
 
+struct Pending {   // join request waiting for the host app (host side only)
+    uint32_t id = 0;
+    uint8_t pk[32] = {0};
+    Session ses;
+    bool approved = false;
+    double created = 0, approvedAt = 0, lastReply = -1e9;
+};
+
+struct SrcStat { uint32_t ip; double winStart; int fails; double banUntil; };
+
 struct Dgram { uint32_t ip; uint16_t port; std::vector<uint8_t> d; };
-struct UdpSock { uint16_t port; std::deque<Dgram> q; };
-struct Listener { uint16_t port; std::deque<int> pending; };
+struct UdpSock { uint16_t port = 0; std::deque<Dgram> q; size_t bytes = 0; };
+struct Listener { uint16_t port = 0; std::deque<int> pending; };
 
 struct Stream {
     int id = 0;
@@ -140,6 +143,7 @@ struct Stream {
 struct Handle { enum K { Udp, Listen, Strm } k; UdpSock u; Listener l; };
 
 struct Net {
+    std::recursive_mutex life;           // serialises host/join/leave
     std::mutex mu;
     std::condition_variable cv;
     uint64_t gen = 0;
@@ -154,11 +158,11 @@ struct Net {
     uint16_t lport = 0;
     Mqtt mqtt;
     RoomKeys rk{};
+    uint8_t sk[32] = {0}, pk[32] = {0};
     uint32_t myId = 0, hostId = 0, selfIp = 0;
-    uint64_t txCtr = 0;
     int brokerRot = 0;
-    double started = 0, nextJoin = 0, nextRoster = 0;
-    bool rosterDirty = false;
+    double started = 0, nextJoin = 0, nextRoster = 0, deadline = 0;
+    bool rosterDirty = false, waiting = false;
     // addresses
     EP pub, lan;
     std::vector<EP> stun;
@@ -166,8 +170,17 @@ struct Net {
     std::thread resolver;
     uint8_t stunTx[12];
     double nextStun = 0;
+    int stunTries = 0;
+    // abuse control
+    Bucket helloB, unkB, punchB, rosterB;
+    std::map<uint64_t, Bucket> epB;
+    std::vector<SrcStat> src;
+    std::deque<double> joinTimes;
+    double joinBlock = 0;
+    std::vector<std::array<uint8_t, 32>> banned;   // kicked keys, room lifetime
     // tables
     std::map<uint32_t, Peer> peers;
+    std::map<uint32_t, Pending> pend;
     std::map<int, Handle> handles;       // udp + listeners
     std::map<int, Stream> streams;
     int nextHandle = 1;
@@ -178,25 +191,44 @@ Net N;
 
 double now() { return now_s(); }
 void notify() { N.gen++; N.cv.notify_all(); }
+int allocHandle() {
+    for (;;) {
+        if (N.nextHandle <= 0 || N.nextHandle > 0x3FFFFFFF) N.nextHandle = 1;
+        int h = N.nextHandle++;
+        if (!N.handles.count(h) && !N.streams.count(h)) return h;
+    }
+}
 
-std::string inboxTopic(uint32_t id) { return "fo2re/v1/" + N.rk.tag + "/" + hex32(id); }
-std::string hostTopic() { return "fo2re/v1/" + N.rk.tag + "/h"; }
+std::string inboxTopic(uint32_t id) { return "fo2re/v2/" + std::string(N.rk.tag) + "/" + hex32(id); }
+std::string hostTopic() { return "fo2re/v2/" + std::string(N.rk.tag) + "/h"; }
+
+bool isBanned(const uint8_t* pk) {
+    for (auto& b : N.banned) if (std::memcmp(b.data(), pk, 32) == 0) return true;
+    return false;
+}
 
 // ------------------------------------------------------------------ framing
-// frame = senderId(4) ctr(8) AEAD(plain) ; header is authenticated; nonce = header
-std::vector<uint8_t> seal(const std::vector<uint8_t>& plain) {
-    uint8_t hdr[12], nonce[12];
-    std::memcpy(hdr, &N.myId, 4);
-    p64(hdr + 4, ++N.txCtr);
-    std::memcpy(nonce, hdr, 12);
-    auto ct = aead_seal(N.rk.key, nonce, hdr, 12, plain.data(), plain.size());
-    std::vector<uint8_t> f(hdr, hdr + 12);
-    f.insert(f.end(), ct.begin(), ct.end());
+// session frame = senderId(4) ctr(8) XChaCha20-Poly1305(plain) | tag ; nonce = ctr, key is per direction
+std::vector<uint8_t> seal(Session& s, const std::vector<uint8_t>& plain) {
+    std::vector<uint8_t> f(12 + plain.size() + 16);
+    for (int i = 0; i < 4; i++) f[i] = uint8_t(N.myId >> (8 * i));
+    p64(f.data() + 4, ++s.txCtr);
+    uint8_t nonce[24] = {0};
+    std::memcpy(nonce, f.data() + 4, 8);
+    aead_seal(s.tx, nonce, f.data(), 12, plain.data(), plain.size(), f.data() + 12);
+    return f;
+}
+// hello frame = 0x00 nonce(24) AEAD_roomKey(plain) ; only used for the key exchange
+std::vector<uint8_t> helloSeal(const std::vector<uint8_t>& plain) {
+    std::vector<uint8_t> f(1 + 24 + plain.size() + 16);
+    f[0] = 0;
+    random_bytes(f.data() + 1, 24);
+    aead_seal(N.rk.hello, f.data() + 1, HELLO_AAD, sizeof HELLO_AAD, plain.data(), plain.size(), f.data() + 25);
     return f;
 }
 
-void rawUdp(const EP& to, const uint8_t* d, size_t n) {
-    if (N.sock < 0 || N.force_relay || !validCand(to)) return;
+void rawSend(const EP& to, const uint8_t* d, size_t n) {
+    if (N.sock < 0) return;
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(to.ip);
@@ -204,45 +236,69 @@ void rawUdp(const EP& to, const uint8_t* d, size_t n) {
     ::sendto(N.sock, d, n, 0, (sockaddr*)&sa, sizeof sa);
 }
 
+bool ipKnownTo(const Peer& p, uint32_t ip) {
+    if (p.direct.ip == ip) return true;
+    for (auto& c : p.cands) if (c.ip == ip) return true;
+    return false;
+}
+
+// The only door for UDP to a non-STUN address. Destination must belong to a current member (same IP as
+// one of its roster candidates or authenticated source). Unverified endpoints (hole punching) are rate
+// limited per endpoint and globally; a verified live direct path is not.
+void rawPeer(const Peer& p, const EP& to, const uint8_t* d, size_t n) {
+    if (N.force_relay || N.sock < 0 || !validCand(to) || !ipKnownTo(p, to.ip)) return;
+    double t = now();
+    bool verified = p.directAlive(t) && to == p.direct;
+    if (!verified) {
+        if (N.epB.size() > 64) N.epB.clear();
+        if (!N.epB[uint64_t(to.ip) << 16 | to.port].take(t, 4.0, 8.0)) return;
+        if (!N.punchB.take(t, 300.0, 100.0)) return;
+    }
+    rawSend(to, d, n);
+}
+
 void sendRelay(uint32_t peer, const std::vector<uint8_t>& frame) { N.mqtt.publish(inboxTopic(peer), frame.data(), frame.size()); }
 
 enum Via { AUTO, DIRECT_ONLY, RELAY_ONLY };
 void sendPlain(Peer& p, const std::vector<uint8_t>& plain, Via via = AUTO) {
-    auto f = seal(plain);
+    auto f = seal(p.ses, plain);
     double t = now();
-    if (via == DIRECT_ONLY) { for (auto& c : p.cands) rawUdp(c, f.data(), f.size()); return; }
-    if (via == AUTO && !N.force_relay && p.directAlive(t)) rawUdp(p.direct, f.data(), f.size());
+    if (via == DIRECT_ONLY) { for (auto& c : p.cands) rawPeer(p, c, f.data(), f.size()); return; }
+    if (via == AUTO && !N.force_relay && p.directAlive(t)) rawPeer(p, p.direct, f.data(), f.size());
     else sendRelay(p.id, f);
 }
+
+void helloTo(uint32_t id, const std::vector<uint8_t>& plain) { auto f = helloSeal(plain); sendRelay(id, f); }
 
 std::vector<EP> selfCands() {
     std::vector<EP> v;
     if (N.pub.ok()) v.push_back(N.pub);
-    if (N.lan.ok()) v.push_back(N.lan);
+    if (N.lan.ok() && !(N.lan == N.pub)) v.push_back(N.lan);
     return v;
 }
-void putCands(std::vector<uint8_t>& b, const std::vector<EP>& c) {
-    b.push_back(uint8_t(c.size()));
-    for (auto& e : c) { p32(b, e.ip); p16(b, e.port); }
-}
-bool getCands(const uint8_t* d, size_t n, size_t& o, std::vector<EP>& out) {
-    if (o >= n) return false;
-    size_t k = d[o++];
-    if (k > 4 || o + 6 * k > n) return false;
-    for (size_t i = 0; i < k; i++, o += 6) {
-        EP e{g32(d + o), g16(d + o + 4)};
-        if (validCand(e)) out.push_back(e);
+
+// A candidate list may not claim an endpoint another member already owns.
+void claimCands(uint32_t owner, std::vector<EP>& c) {
+    for (size_t i = 0; i < c.size();) {
+        bool taken = false;
+        for (auto& [id, p] : N.peers) if (id != owner) for (auto& e : p.cands) taken |= e == c[i];
+        if (taken) c.erase(c.begin() + long(i)); else i++;
     }
-    return true;
 }
 
 // ------------------------------------------------------------------ roster (host authoritative)
 void sendRoster(uint32_t only = 0) {
     std::vector<uint8_t> b{T_ROSTER, uint8_t(N.peers.size() + 1)};
-    p32(b, N.myId); p32(b, HOST_IP); putCands(b, selfCands());
-    for (auto& [id, p] : N.peers) { p32(b, id); p32(b, p.ip); putCands(b, p.cands); }
+    p32(b, N.myId); p32(b, HOST_IP);
+    b.insert(b.end(), N.pk, N.pk + 32);
+    putCands(b, selfCands());
+    for (auto& [id, p] : N.peers) {
+        p32(b, id); p32(b, p.ip);
+        b.insert(b.end(), p.pk, p.pk + 32);
+        putCands(b, p.cands);
+    }
     for (auto& [id, p] : N.peers)
-        if (!only || only == id) { auto f = seal(b); sendRelay(id, f); }
+        if (!only || only == id) sendRelay(id, seal(p.ses, b));
 }
 
 uint32_t allocIp() {
@@ -257,6 +313,13 @@ uint32_t allocIp() {
 
 void failStreamsOf(uint32_t peer) {
     for (auto& [id, s] : N.streams) if (s.peer == peer && !s.failed) { s.failed = true; }
+}
+
+bool newPeer(uint32_t id, const uint8_t pk[32], uint32_t ip, Peer& out) {
+    out = Peer();
+    out.id = id; out.ip = ip;
+    std::memcpy(out.pk, pk, 32);
+    return derive_session(N.rk.key, N.sk, N.pk, pk, out.ses.tx, out.ses.rx);
 }
 
 // ------------------------------------------------------------------ streams
@@ -307,7 +370,7 @@ void pumpStream(Stream& s, double t) {
     if (win < SEG && s.una == s.nxt) win = SEG;   // window probe
     int budget = 40;
     while (budget-- > 0) {
-        if (s.nxt < s.dataEnd) {
+        if (int32_t(s.dataEnd - s.nxt) > 0) {
             uint32_t inflight = s.nxt - s.una;
             if (inflight >= win) break;
             size_t off = s.nxt - s.una;
@@ -360,12 +423,14 @@ void onStream(Peer& p, const uint8_t* d, size_t n) {
         }
         Handle* l = nullptr;
         for (auto& [h, hd] : N.handles) if (hd.k == Handle::Listen && hd.l.port == dp) { l = &hd; break; }
-        if (!l || l->l.pending.size() >= BACKLOG || N.streams.size() >= MAX_STREAMS || N.handles.size() + N.streams.size() >= MAX_HANDLES) {
+        size_t mine = 0;
+        for (auto& [sid, ss] : N.streams) mine += ss.peer == p.id && !ss.failed;
+        if (!l || l->l.pending.size() >= BACKLOG || mine >= PEER_STREAMS || N.streams.size() >= MAX_STREAMS || N.handles.size() + N.streams.size() >= MAX_HANDLES) {
             sendRst(p, dp, sp);
             return;
         }
         Stream ns;
-        ns.id = N.nextHandle++;
+        ns.id = allocHandle();
         ns.peer = p.id; ns.pip = p.ip; ns.lport = dp; ns.rport = sp;
         ns.established = ns.passive = true;
         ns.created = ns.lastProgress = t;
@@ -410,7 +475,7 @@ void onStream(Peer& p, const uint8_t* d, size_t n) {
                 o = s->ooo.erase(o);
             }
             notify();
-        } else if (dn && !(flags & F_FIN) && int32_t(seq - s->rnxt) > 0 && seq - s->rnxt < RCV_CAP && s->ooo.size() < 48 && !s->ooo.count(seq)) {
+        } else if (dn && !(flags & F_FIN) && int32_t(seq - s->rnxt) > 0 && seq - s->rnxt < RCV_CAP && s->ooo.size() < MAX_OOO && !s->ooo.count(seq)) {
             s->ooo[seq] = std::vector<uint8_t>(data, data + dn);
         }
         s->ackDue = true;
@@ -427,129 +492,153 @@ void reapStreams(double t) {
             else if (s.finAcked() && (s.rfin || t - s.closedAt > 5.0)) drop = true;
             else if (t - s.closedAt > 30.0) drop = true;
         }
+        if (s.passive && !s.accepted && !s.failed && t - s.created > 30.0) s.failed = true;   // nobody accepted it
         if (!s.accepted && s.passive && s.failed) drop = true;
         if (drop) it = N.streams.erase(it); else ++it;
     }
 }
 
 // ------------------------------------------------------------------ frame receive
-void setPeerAddrs(Peer& p, const std::vector<EP>& c) { p.cands = c; }
-
-void onRoster(uint32_t from, const uint8_t* d, size_t n) {
+void onRoster(Peer& hp, const uint8_t* d, size_t n) {
     if (N.host) return;
-    if (n < 2) return;
-    size_t cnt = d[1], o = 2;
-    if (cnt < 2 || cnt > VLAN_MAX_MEMBERS) return;
-    struct E { uint32_t id, ip; std::vector<EP> c; };
-    std::vector<E> es;
-    for (size_t i = 0; i < cnt; i++) {
-        if (o + 8 > n) return;
-        E e{g32(d + o), g32(d + o + 4), {}};
-        o += 8;
-        if ((e.ip & 0xFFFF0000u) != NET_BASE || (e.ip & 0xFFFF) < 1 || (e.ip & 0xFFFF) > 9) return;
-        if (!getCands(d, n, o, e.c)) return;
-        for (auto& x : es) if (x.id == e.id || x.ip == e.ip) return;
-        es.push_back(std::move(e));
-    }
-    if (es[0].id != from || es[0].ip != HOST_IP) return;
-    if (N.hostId && N.hostId != from) return;
-    uint32_t mine = 0;
-    for (auto& e : es) if (e.id == N.myId) mine = e.ip;
-    if (!mine || mine == HOST_IP) return;
-    N.hostId = from;
-    N.selfIp = mine;
     double t = now();
+    if (!N.rosterB.take(t, 4.0, 4.0)) return;   // each new member costs an X25519
+    std::vector<RosterEntry> es;
+    if (!parseRoster(d, n, es)) return;
+    if (es[0].id != hp.id || es[0].ip != HOST_IP || std::memcmp(es[0].pk, hp.pk, 32) != 0) return;
+    uint32_t mine = 0;
+    for (auto& e : es) {
+        if (id_of(e.pk) != e.id) return;
+        if (e.id == N.myId) { if (std::memcmp(e.pk, N.pk, 32) != 0) return; mine = e.ip; }
+    }
+    if (!mine || mine == HOST_IP) return;
+    N.selfIp = mine;
     for (auto it = N.peers.begin(); it != N.peers.end();) {
         bool keep = false;
-        for (auto& e : es) keep |= e.id == it->first;
+        for (auto& e : es) keep |= e.id == it->first && std::memcmp(e.pk, it->second.pk, 32) == 0;
         if (!keep) { failStreamsOf(it->first); it = N.peers.erase(it); } else ++it;
     }
     for (auto& e : es) {
         if (e.id == N.myId) continue;
-        Peer& p = N.peers[e.id];
-        if (!p.id) { p.id = e.id; p.created = t; p.nextPing = t; }
-        p.ip = e.ip;
-        setPeerAddrs(p, e.c);
+        auto it = N.peers.find(e.id);
+        if (it == N.peers.end()) {
+            Peer np;
+            if (!newPeer(e.id, e.pk, e.ip, np)) continue;
+            np.created = t; np.nextPing = t;
+            it = N.peers.emplace(e.id, std::move(np)).first;
+        }
+        it->second.ip = e.ip;
+        it->second.cands = e.c;
     }
-    if (N.state != VLAN_CONNECTED) { N.state = VLAN_CONNECTED; N.info = "joined"; }
+    if (N.state != VLAN_CONNECTED) { N.state = VLAN_CONNECTED; N.info = "joined"; N.waiting = false; }
     notify();
 }
 
-void deliverUdp(uint32_t srcIp, uint16_t sp, uint16_t dp, bool bcast, uint32_t dstIp, const uint8_t* d, size_t n) {
-    (void)bcast; (void)dstIp;
+void deliverUdp(uint32_t srcIp, uint16_t sp, uint16_t dp, const uint8_t* d, size_t n) {
     for (auto& [h, hd] : N.handles)
-        if (hd.k == Handle::Udp && hd.u.port == dp && hd.u.q.size() < UDP_QUEUE) {
+        if (hd.k == Handle::Udp && hd.u.port == dp && hd.u.q.size() < UDP_QUEUE && hd.u.bytes + n <= UDP_QUEUE_BYTES) {
+            hd.u.bytes += n;
             hd.u.q.push_back({srcIp, sp, std::vector<uint8_t>(d, d + n)});
             notify();
         }
 }
 
+void noteFail(uint32_t ip, double t) {
+    for (auto& s : N.src)
+        if (s.ip == ip) {
+            if (t - s.winStart > 10.0) { s.winStart = t; s.fails = 0; }
+            if (++s.fails >= 20) s.banUntil = t + 60.0;
+            return;
+        }
+    if (N.src.size() >= 128) N.src.erase(N.src.begin());
+    N.src.push_back({ip, t, 1, 0});
+}
+
+// Datagram source filter, before any crypto. Members pass; strangers share a small budget and are
+// banned for a minute after repeated authentication failures.
+bool acceptSrc(const EP& src, double t) {
+    for (auto& [id, p] : N.peers) if (ipKnownTo(p, src.ip)) return true;
+    for (auto& s : N.src) if (s.ip == src.ip && t < s.banUntil) return false;
+    return N.unkB.take(t, 300.0, 300.0);
+}
+
+void promote(const Pending& pd, const uint8_t* b, size_t bn, double t) {
+    size_t o = 1;
+    std::vector<EP> c;
+    if (!getCands(b, bn, o, c)) return;
+    uint32_t ip = allocIp();
+    if (!ip || N.peers.size() + 1 >= VLAN_MAX_MEMBERS) return;
+    Peer np;
+    np.id = pd.id; np.ip = ip; std::memcpy(np.pk, pd.pk, 32);
+    np.ses = pd.ses; np.created = t; np.nextPing = t; np.lastRelay = t;
+    claimCands(np.id, c);
+    np.cands = c;
+    uint32_t id = pd.id;
+    N.pend.erase(id);
+    N.peers.emplace(id, std::move(np));
+    N.rosterDirty = true;
+    notify();
+}
+
+void onHello(const uint8_t* d, size_t n, bool viaRelay);
+
 void onFrame(const uint8_t* d, size_t n, bool viaRelay, const EP& src) {
+    if (n < 1) return;
+    if (d[0] == 0) { onHello(d, n, viaRelay); return; }
     if (n < 12 + 1 + 16 || n > MAX_FRAME) return;
+    if (!viaRelay && N.force_relay) return;
     uint32_t sid = g32(d);
     uint64_t ctr = g64(d + 4);
-    if (sid == N.myId || sid == 0) return;
-    if (!viaRelay && N.force_relay) return;
+    if (sid == N.myId) return;
+    double t = now();
+    Peer* p = nullptr;
+    Pending* pd = nullptr;
+    Session* ses = nullptr;
     auto pit = N.peers.find(sid);
-    Peer* p = pit == N.peers.end() ? nullptr : &pit->second;
-    if (p && !p->win.check(ctr)) return;
-    std::vector<uint8_t> pl;
-    if (!aead_open(N.rk.key, d, d, 12, d + 12, n - 12, pl) || pl.empty()) return;
+    if (pit != N.peers.end()) { p = &pit->second; ses = &p->ses; }
+    else if (N.host) {
+        auto q = N.pend.find(sid);
+        if (q != N.pend.end() && q->second.approved) { pd = &q->second; ses = &pd->ses; }
+    }
+    if (!ses) { if (!viaRelay) noteFail(src.ip, t); return; }   // unknown sender: no crypto spent
+    if (p && !p->rxB.take(t, 3000.0, 3000.0)) return;
+    if (!ses->win.check(ctr)) return;
+    uint8_t nonce[24] = {0};
+    std::memcpy(nonce, d + 4, 8);
+    std::vector<uint8_t> pl(n - 28);
+    if (!aead_open(ses->rx, nonce, d, 12, d + 12, n - 12, pl.data())) { if (!viaRelay) noteFail(src.ip, t); return; }
+    ses->win.mark(ctr);
+    if (pl.empty()) return;
     uint8_t type = pl[0];
     const uint8_t* b = pl.data();
     size_t bn = pl.size();
-    double t = now();
-    if (p) p->win.mark(ctr);
-    // frames from non-members are only valid for the join handshake
-    if (!p) {
-        if (type == T_JOIN && N.host) {
-            size_t o = 1;
-            std::vector<EP> c;
-            if (!getCands(b, bn, o, c)) return;
-            if (N.peers.size() + 1 >= VLAN_MAX_MEMBERS) {
-                std::vector<uint8_t> f{T_FULL};
-                sendRelay(sid, seal(f));
-                return;
-            }
-            Peer np;
-            np.id = sid; np.ip = allocIp(); np.created = t; np.cands = c; np.nextPing = t;
-            np.lastRelay = t;
-            if (!np.ip) return;
-            N.peers[sid] = np;
-            N.peers[sid].win.mark(ctr);
-            N.rosterDirty = true;
-            notify();
-        } else if (type == T_ROSTER && !N.host && (N.hostId == 0 || sid == N.hostId)) {
-            onRoster(sid, b, bn);
-        } else if (type == T_FULL && !N.host && N.hostId == 0) {
-            N.state = VLAN_FAILED; N.info = "room is full"; notify();
-        }
-        return;
-    }
+    // an approved applicant proves it holds its private key with its first frame: JOIN
+    if (pd) { if (type == T_JOIN) promote(*pd, b, bn, t); return; }
     if (viaRelay) p->lastRelay = t;
-    else { p->lastDirect = t; p->direct = src; }
+    else if (ipKnownTo(*p, src.ip)) { p->lastDirect = t; p->direct = src; }
+    else return;
     switch (type) {
     case T_JOIN:
         if (N.host) {
             size_t o = 1;
             std::vector<EP> c;
-            if (getCands(b, bn, o, c)) { p->cands = c; sendRoster(sid); }
+            if (getCands(b, bn, o, c)) { claimCands(sid, c); p->cands = c; sendRoster(sid); }
         }
         break;
     case T_ROSTER:
-        if (sid == N.hostId) onRoster(sid, b, bn);
+        if (sid == N.hostId) onRoster(*p, b, bn);
         break;
     case T_PING:
         if (bn >= 5) {
             std::vector<uint8_t> r{T_PONG};
             r.insert(r.end(), b + 1, b + 5);
-            auto f = seal(r);
-            if (viaRelay) sendRelay(sid, f); else rawUdp(src, f.data(), f.size());
+            auto f = seal(p->ses, r);
+            if (viaRelay) sendRelay(sid, f); else rawPeer(*p, src, f.data(), f.size());
         }
         break;
     case T_PONG:
         if (bn >= 5) {
-            int rtt = int(uint32_t(t * 1000.0) - g32(b + 1));
+            int rtt = int(uint32_t(uint64_t(t * 1000.0)) - g32(b + 1));
             if (rtt < 0 || rtt > 60000) break;
             (viaRelay ? p->rttRelay : p->rttDirect) = rtt;
         }
@@ -559,12 +648,14 @@ void onFrame(const uint8_t* d, size_t n, bool viaRelay, const EP& src) {
         else if (N.host) { failStreamsOf(sid); N.peers.erase(sid); N.rosterDirty = true; }
         notify();
         break;
+    case T_KICK:
+        if (sid == N.hostId && !N.host) { N.state = VLAN_KICKED; N.info = "kicked by host"; for (auto& [id, pp] : N.peers) failStreamsOf(id); notify(); }
+        break;
     case T_DATA:
         if (bn >= 6 && N.state == VLAN_CONNECTED) {
             uint16_t sp = g16(b + 1), dp = g16(b + 3);
-            bool bc = b[5] & 1;
             if (bn - 6 > VLAN_MAX_UDP) break;
-            deliverUdp(p->ip, sp, dp, bc, bc ? 0xFFFFFFFFu : N.selfIp, b + 6, bn - 6);
+            deliverUdp(p->ip, sp, dp, b + 6, bn - 6);
         }
         break;
     case T_STREAM:
@@ -573,28 +664,111 @@ void onFrame(const uint8_t* d, size_t n, bool viaRelay, const EP& src) {
     }
 }
 
+// ------------------------------------------------------------------ hello (key exchange)
+void sendHostAnswer(Pending& pd, double t) {
+    pd.lastReply = t;
+    std::vector<uint8_t> b{pd.approved ? uint8_t(H_ACCEPT) : uint8_t(H_WAIT)};
+    b.insert(b.end(), pd.pk, pd.pk + 32);
+    if (pd.approved) b.insert(b.end(), N.pk, N.pk + 32);
+    helloTo(pd.id, b);
+}
+
+void onJoinReq(const uint8_t* pk, double t) {
+    if (!N.host || N.state != VLAN_CONNECTED) return;
+    uint32_t id = id_of(pk);
+    if (id == N.myId || isBanned(pk)) return;
+    auto pi = N.peers.find(id);
+    if (pi != N.peers.end()) {   // already a member: its ACCEPT was lost
+        if (std::memcmp(pi->second.pk, pk, 32) == 0 && t - pi->second.lastAccept >= 1.0) {
+            pi->second.lastAccept = t;
+            std::vector<uint8_t> b{H_ACCEPT};
+            b.insert(b.end(), pk, pk + 32); b.insert(b.end(), N.pk, N.pk + 32);
+            helloTo(id, b);
+        }
+        return;
+    }
+    auto qi = N.pend.find(id);
+    if (qi != N.pend.end()) {
+        if (std::memcmp(qi->second.pk, pk, 32) == 0 && t - qi->second.lastReply >= 1.0) sendHostAnswer(qi->second, t);
+        return;
+    }
+    // a new request: at most 5 per 10 s, then back off for 10 s
+    if (t < N.joinBlock) return;
+    while (!N.joinTimes.empty() && t - N.joinTimes.front() > 10.0) N.joinTimes.pop_front();
+    if (N.joinTimes.size() >= 5) { N.joinBlock = t + 10.0; return; }
+    size_t waitingN = 0, approvedN = 0;
+    for (auto& [i, q] : N.pend) (q.approved ? approvedN : waitingN)++;
+    N.joinTimes.push_back(t);
+    if (N.peers.size() + approvedN + 1 >= VLAN_MAX_MEMBERS) {
+        std::vector<uint8_t> b{H_FULL};
+        b.insert(b.end(), pk, pk + 32);
+        helloTo(id, b);
+        return;
+    }
+    if (waitingN >= MAX_PENDING) return;   // the host is already looking at 3 requests
+    Pending pd;
+    pd.id = id; std::memcpy(pd.pk, pk, 32); pd.created = t;
+    if (!derive_session(N.rk.key, N.sk, N.pk, pk, pd.ses.tx, pd.ses.rx)) return;
+    auto& ref = N.pend.emplace(id, std::move(pd)).first->second;
+    sendHostAnswer(ref, t);
+    notify();
+}
+
+void onHello(const uint8_t* d, size_t n, bool viaRelay) {
+    if (!viaRelay || n < 1 + 24 + 1 + 16 || n > MAX_HELLO) return;
+    double t = now();
+    if (!N.helloB.take(t, 100.0, 60.0)) return;
+    uint8_t pl[MAX_HELLO];
+    size_t pn = n - 1 - 24 - 16;
+    if (!aead_open(N.rk.hello, d + 1, HELLO_AAD, sizeof HELLO_AAD, d + 25, n - 25, pl)) return;
+    if (pn < 33) return;
+    switch (pl[0]) {
+    case H_JOIN:
+        if (pn == 33) onJoinReq(pl + 1, t);
+        break;
+    case H_ACCEPT:
+        if (!N.host && pn == 65 && !N.hostId && N.state == VLAN_CONNECTING && std::memcmp(pl + 1, N.pk, 32) == 0) {
+            const uint8_t* hpk = pl + 33;
+            uint32_t hid = id_of(hpk);
+            if (hid == N.myId) return;
+            Peer hp;
+            if (!newPeer(hid, hpk, HOST_IP, hp)) return;
+            hp.created = t; hp.nextPing = t; hp.lastRelay = t;
+            N.peers.emplace(hid, std::move(hp));
+            N.hostId = hid;
+            N.waiting = false;
+            N.info = "joining";
+            N.deadline = t + JOIN_TIMEOUT;
+            N.nextJoin = 0;
+            notify();
+        }
+        break;
+    case H_WAIT:
+        if (!N.host && pn == 33 && !N.hostId && N.state == VLAN_CONNECTING && std::memcmp(pl + 1, N.pk, 32) == 0 && !N.waiting) {
+            N.waiting = true; N.info = "waiting for host"; N.deadline = t + WAIT_TIMEOUT; notify();
+        }
+        break;
+    case H_DENY:
+        if (!N.host && pn == 33 && !N.hostId && N.state == VLAN_CONNECTING && std::memcmp(pl + 1, N.pk, 32) == 0) {
+            N.state = VLAN_FAILED; N.info = "rejected by host"; N.waiting = false; notify();
+        }
+        break;
+    case H_FULL:
+        if (!N.host && pn == 33 && !N.hostId && N.state == VLAN_CONNECTING && std::memcmp(pl + 1, N.pk, 32) == 0) {
+            N.state = VLAN_FAILED; N.info = "room is full"; notify();
+        }
+        break;
+    }
+}
+
 // ------------------------------------------------------------------ STUN
 void stunRx(const uint8_t* d, size_t n, const EP& from) {
-    if (n < 20 || d[0] != 0x01 || d[1] != 0x01 || g32(d + 4) != 0x42A41221u) return;
-    if (std::memcmp(d + 8, N.stunTx, 12) != 0) return;
+    if (N.pub.ok()) return;
     bool known = false;
-    for (auto& s : N.stun) known |= s.ip == from.ip;
+    for (auto& s : N.stun) known |= s.ip == from.ip && s.port == from.port;
     if (!known) return;
-    size_t i = 20;
-    while (i + 4 <= n) {
-        uint16_t type = uint16_t(d[i] << 8 | d[i + 1]), len = uint16_t(d[i + 2] << 8 | d[i + 3]);
-        const uint8_t* v = d + i + 4;
-        if (i + 4 + len > n) break;
-        if ((type == 0x0020 || type == 0x0001) && len >= 8 && v[1] == 0x01) {
-            uint16_t port = uint16_t(v[2] << 8 | v[3]);
-            uint32_t ip = uint32_t(v[4]) << 24 | uint32_t(v[5]) << 16 | uint32_t(v[6]) << 8 | v[7];
-            if (type == 0x0020) { port ^= 0x2112; ip ^= 0x2112A442u; }
-            EP e{ip, port};
-            if (validCand(e)) N.pub = e;
-            return;
-        }
-        i += 4 + ((len + 3u) & ~3u);
-    }
+    EP e;
+    if (parseStun(d, n, N.stunTx, e)) N.pub = e;
 }
 
 EP lanAddr(uint16_t port) {
@@ -612,6 +786,7 @@ EP lanAddr(uint16_t port) {
         e.port = port;
     }
     ::close(s);
+    if (!validCand(e)) e = EP();
     return e;
 }
 
@@ -621,42 +796,82 @@ void startMqtt() {
     if (N.host) subs.push_back(hostTopic());
     std::vector<std::string> brokers(std::begin(BROKERS), std::end(BROKERS));
     std::rotate(brokers.begin(), brokers.begin() + N.brokerRot, brokers.end());
-    N.mqtt.start(brokers, "fo2re-" + hex32(N.myId), subs);
+    uint8_t r[6] = {0};
+    random_bytes(r, 6);   // unrelated to the member id: a stranger can not kick us off the broker by reusing it
+    std::string cid = "fo2re-";
+    for (uint8_t c : r) { char h[3]; std::snprintf(h, sizeof h, "%02x", c); cid += h; }
+    N.mqtt.start(brokers, cid, subs);
+}
+
+void kickPeer(Peer& p) {
+    const uint32_t pid = p.id;
+    std::vector<uint8_t> b{T_KICK};
+    for (int i = 0; i < 3; i++) {   // best effort, over both paths
+        auto f = seal(p.ses, b);
+        sendRelay(p.id, f);
+        for (auto& c : p.cands) rawPeer(p, c, f.data(), f.size());
+        if (p.directAlive(now())) rawPeer(p, p.direct, f.data(), f.size());
+    }
+    if (N.banned.size() < MAX_BANNED) { std::array<uint8_t, 32> a; std::memcpy(a.data(), p.pk, 32); N.banned.push_back(a); }
+    failStreamsOf(pid);
+    N.peers.erase(pid);
+    N.rosterDirty = true;
+    notify();
 }
 
 void tick(double t) {
-    // STUN until we know our public endpoint
-    if (!N.force_relay && N.resolved && !N.pub.ok() && t >= N.nextStun) {
+    // STUN until we know our public endpoint (bounded: 3 servers, 0.5 s apart, 40 tries)
+    if (!N.force_relay && N.resolved && !N.pub.ok() && t >= N.nextStun && N.stunTries < 40) {
         uint8_t req[20] = {0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42};
         std::memcpy(req + 8, N.stunTx, 12);
-        for (auto& s : N.stun) rawUdp(s, req, sizeof req);
+        for (auto& s : N.stun) rawSend(s, req, sizeof req);
         N.nextStun = t + 0.5;
+        N.stunTries++;
     }
     bool stunReady = N.pub.ok() || N.force_relay || t - N.started > 2.5;
 
-    // joiner: ask the host until the roster arrives
     if (!N.host && N.state == VLAN_CONNECTING) {
         if (N.mqtt.state() == Mqtt::Online && stunReady && t >= N.nextJoin) {
-            std::vector<uint8_t> b{T_JOIN};
-            putCands(b, selfCands());
-            auto f = seal(b);
-            N.mqtt.publish(hostTopic(), f.data(), f.size());
-            N.nextJoin = t + 1.5;
+            if (!N.hostId) {   // ask for a seat (key exchange hello)
+                std::vector<uint8_t> b{H_JOIN};
+                b.insert(b.end(), N.pk, N.pk + 32);
+                auto f = helloSeal(b);
+                N.mqtt.publish(hostTopic(), f.data(), f.size());
+                N.nextJoin = t + (N.waiting ? 5.0 : 1.5);
+            } else {           // approved: prove key possession and hand over our endpoints
+                auto hp = N.peers.find(N.hostId);
+                if (hp != N.peers.end()) {
+                    std::vector<uint8_t> b{T_JOIN};
+                    putCands(b, selfCands());
+                    sendRelay(N.hostId, seal(hp->second.ses, b));
+                }
+                N.nextJoin = t + 1.5;
+            }
         }
         // the host may sit on another broker (ours was briefly down at its start): rotate while unanswered
-        if (t - N.started > 7.0 * (N.brokerRot + 1) && N.brokerRot < 2) { N.brokerRot++; startMqtt(); }
+        if (!N.hostId && !N.waiting && t - N.started > 7.0 * (N.brokerRot + 1) && N.brokerRot < 2) { N.brokerRot++; startMqtt(); }
         if (N.mqtt.state() == Mqtt::Failed) { N.state = VLAN_FAILED; N.info = "no broker reachable"; notify(); }
-        else if (t - N.started > JOIN_TIMEOUT) { N.state = VLAN_FAILED; N.info = "room not found"; notify(); }
+        else if (t > N.deadline) { N.state = VLAN_FAILED; N.info = N.waiting ? "host did not answer" : "room not found"; N.waiting = false; notify(); }
     }
     if (N.host && N.state == VLAN_CONNECTING) {
         if (N.mqtt.state() == Mqtt::Online) { N.state = VLAN_CONNECTED; N.info = "room open via " + N.mqtt.broker(); notify(); }
         else if (N.mqtt.state() == Mqtt::Failed) { N.state = VLAN_FAILED; N.info = "no broker reachable"; notify(); }
     }
     if (N.state != VLAN_CONNECTED) return;
-    if (N.state == VLAN_CONNECTED && !N.host && N.mqtt.state() == Mqtt::Failed && N.peers.empty()) { N.state = VLAN_FAILED; N.info = "broker lost"; notify(); }
+    if (!N.host && N.mqtt.state() == Mqtt::Failed && N.peers.empty()) { N.state = VLAN_FAILED; N.info = "broker lost"; notify(); }
 
-    // host: member timeouts and roster pushes
     if (N.host) {
+        for (auto it = N.pend.begin(); it != N.pend.end();) {
+            Pending& q = it->second;
+            bool drop = false;
+            if (!q.approved && t - q.created > APPROVE_TIMEOUT) {   // unanswered = rejected
+                std::vector<uint8_t> b{H_DENY};
+                b.insert(b.end(), q.pk, q.pk + 32);
+                helloTo(q.id, b);
+                drop = true;
+            } else if (q.approved && t - q.approvedAt > 15.0) drop = true;
+            if (drop) { it = N.pend.erase(it); notify(); } else ++it;
+        }
         for (auto it = N.peers.begin(); it != N.peers.end();) {
             double last = std::max({it->second.lastDirect, it->second.lastRelay, it->second.created});
             if (t - last > PEER_DEAD) { failStreamsOf(it->first); it = N.peers.erase(it); N.rosterDirty = true; notify(); }
@@ -674,18 +889,15 @@ void tick(double t) {
         if (t < p.nextPing) continue;
         bool da = p.directAlive(t);
         std::vector<uint8_t> ping{T_PING};
-        p32(ping, uint32_t(t * 1000.0));
+        p32(ping, uint32_t(uint64_t(t * 1000.0)));
         if (!N.force_relay) {
-            auto f = seal(ping);
-            if (da) rawUdp(p.direct, f.data(), f.size());
-            else for (auto& c : p.cands) rawUdp(c, f.data(), f.size());
+            auto f = seal(p.ses, ping);
+            if (da) rawPeer(p, p.direct, f.data(), f.size());
+            else for (auto& c : p.cands) rawPeer(p, c, f.data(), f.size());
         }
-        bool needRelay = N.force_relay || !da;
-        if (needRelay || t >= p.nextRelayPing) {
-            if (t >= p.nextRelayPing) { sendRelay(id, seal(ping)); p.nextRelayPing = t + (da ? 15.0 : 1.5); }
-        }
+        if (t >= p.nextRelayPing) { sendRelay(id, seal(p.ses, ping)); p.nextRelayPing = t + (da ? 15.0 : 1.5); }
         double age = t - p.created;
-        p.nextPing = t + (da ? 1.0 : (age < 10 ? 0.3 : 1.5));
+        p.nextPing = t + (da ? 1.0 : (age < 10 ? 0.3 : age < 30 ? 1.5 : 10.0));   // stop hammering endpoints that never answer
     }
     for (auto& [id, s] : N.streams) pumpStream(s, t);
     reapStreams(t);
@@ -697,6 +909,7 @@ void loop() {
         pollfd pf{N.sock, POLLIN, 0};
         ::poll(&pf, 1, 8);
         std::lock_guard<std::mutex> l(N.mu);
+        double t = now();
         for (int i = 0; i < 256; i++) {
             sockaddr_in sa{};
             socklen_t sl = sizeof sa;
@@ -704,11 +917,13 @@ void loop() {
             if (n <= 0) break;
             EP src{ntohl(sa.sin_addr.s_addr), ntohs(sa.sin_port)};
             if (n >= 20 && buf[0] == 0x01 && g32(buf + 4) == 0x42A41221u) stunRx(buf, size_t(n), src);
-            else onFrame(buf, size_t(n), false, src);
+            else if (acceptSrc(src, t)) onFrame(buf, size_t(n), false, src);
         }
+        std::string inbox = inboxTopic(N.myId), htop = N.host ? hostTopic() : std::string();
         for (auto& m : N.mqtt.take()) {
-            // only our own topics are subscribed; anything else is ignored
-            onFrame(m.payload.data(), m.payload.size(), true, EP{});
+            // only our own topics are subscribed; a broker sending anything else is ignored
+            if (m.topic == inbox) onFrame(m.payload.data(), m.payload.size(), true, EP{});
+            else if (N.host && m.topic == htop && !m.payload.empty() && m.payload[0] == 0) onFrame(m.payload.data(), m.payload.size(), true, EP{});
         }
         tick(now());
     }
@@ -716,23 +931,32 @@ void loop() {
 
 // ------------------------------------------------------------------ lifecycle
 void resetTables() {
-    N.peers.clear(); N.handles.clear(); N.streams.clear();
+    N.peers.clear(); N.pend.clear(); N.handles.clear(); N.streams.clear();
     N.pub = EP(); N.lan = EP(); N.stun.clear(); N.resolved = false;
-    N.selfIp = 0; N.hostId = 0; N.txCtr = 0; N.rosterDirty = false;
+    N.selfIp = 0; N.hostId = 0; N.rosterDirty = false; N.waiting = false;
+    N.src.clear(); N.epB.clear(); N.joinTimes.clear(); N.banned.clear(); N.joinBlock = 0; N.stunTries = 0;
+    N.helloB = N.unkB = N.punchB = N.rosterB = Bucket();
+    wipe(N.sk, 32); wipe(N.pk, 32); wipe(&N.rk, sizeof N.rk);
+    N.myId = 0;
 }
 
 bool startRoom(bool host, const std::string& code) {
-    RoomKeys rk = deriveKeys(code);
+    RoomKeys rk;
+    uint8_t sk[32], pk[32];
+    if (!derive_room(code.data(), code.size(), rk) || !new_keypair(sk, pk)) return false;
+    uint8_t stunTx[12];
+    if (!random_bytes(stunTx, 12)) return false;
     std::lock_guard<std::mutex> l(N.mu);   // only held for setup; the thread starts after
     resetTables();
     N.rk = rk;
+    std::memcpy(N.sk, sk, 32); std::memcpy(N.pk, pk, 32);
+    wipe(sk, 32);
+    N.myId = id_of(pk);
+    std::memcpy(N.stunTx, stunTx, 12);
     N.host = host;
     N.state = VLAN_CONNECTING;
     N.info = "connecting";
-    random_bytes(&N.myId, 4);
-    N.myId |= 1;
-    random_bytes(N.stunTx, 12);
-    N.started = now(); N.nextJoin = 0; N.nextRoster = 0; N.nextStun = 0;
+    N.started = now(); N.nextJoin = 0; N.nextRoster = 0; N.nextStun = 0; N.deadline = N.started + JOIN_TIMEOUT;
     N.sock = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (N.sock < 0) { N.state = VLAN_FAILED; return false; }
     int big = 1 << 20;
@@ -777,15 +1001,16 @@ bool startRoom(bool host, const std::string& code) {
 void vlan_set_force_relay(bool on) { std::lock_guard<std::mutex> l(N.mu); N.force_relay = on; }
 
 void vlan_leave() {
+    std::lock_guard<std::recursive_mutex> life(N.life);
     {
         std::lock_guard<std::mutex> l(N.mu);
         if (!N.active) return;
         if (N.state == VLAN_CONNECTED) {
             std::vector<uint8_t> b{T_BYE};
             for (auto& [id, p] : N.peers) {
-                auto f = seal(b);
+                auto f = seal(p.ses, b);
                 sendRelay(id, f);
-                for (auto& c : p.cands) rawUdp(c, f.data(), f.size());
+                for (auto& c : p.cands) rawPeer(p, c, f.data(), f.size());
             }
         }
     }
@@ -793,28 +1018,30 @@ void vlan_leave() {
     N.quit = true;
     if (N.th.joinable()) N.th.join();
     N.mqtt.stop();
-    std::lock_guard<std::mutex> l(N.mu);
-    N.active = false;
-    if (N.sock >= 0) ::close(N.sock);
-    N.sock = -1;
-    N.state = VLAN_IDLE;
-    N.info.clear();
     std::thread r;
-    r.swap(N.resolver);
-    N.mu.unlock();
+    {
+        std::lock_guard<std::mutex> l(N.mu);
+        N.active = false;
+        if (N.sock >= 0) ::close(N.sock);
+        N.sock = -1;
+        N.state = VLAN_IDLE;
+        N.info.clear();
+        r.swap(N.resolver);
+    }
     if (r.joinable()) r.join();
-    N.mu.lock();
+    std::lock_guard<std::mutex> l(N.mu);
     resetTables();
     notify();
 }
 
 bool vlan_host(std::string* code_out) {
+    std::lock_guard<std::recursive_mutex> life(N.life);
     try {
         vlan_leave();
         std::string code;
         while (code.size() < CODE_LEN) {
             uint8_t r;
-            random_bytes(&r, 1);
+            if (!random_bytes(&r, 1)) return false;
             if (r < 248) code.push_back(ALPHABET[r % 31]);   // 248 = 8*31, no modulo bias
         }
         if (!startRoom(true, code)) return false;
@@ -824,6 +1051,7 @@ bool vlan_host(std::string* code_out) {
 }
 
 bool vlan_join(const std::string& code_in) {
+    std::lock_guard<std::recursive_mutex> life(N.life);
     try {
         std::string code;
         if (!normalizeCode(code_in, code)) return false;
@@ -839,6 +1067,8 @@ VlanStatus vlan_status() {
     s.is_host = N.host;
     s.self_ip = N.state == VLAN_CONNECTED ? N.selfIp : 0;
     s.members = N.state == VLAN_CONNECTED ? int(N.peers.size()) + 1 : 0;
+    if (N.active) fingerprint(N.pk, s.tag);
+    s.waiting = N.waiting && N.state == VLAN_CONNECTING;
     std::snprintf(s.info, sizeof s.info, "%s", N.info.c_str());
     return s;
 }
@@ -910,7 +1140,7 @@ int vlan_udp_bind(uint16_t port) {
     if (!N.active || N.handles.size() + N.streams.size() >= MAX_HANDLES) return VLAN_ERROR;
     if (!port) { do { port = N.nextEph++; if (N.nextEph < 49152) N.nextEph = 49152; } while (portUsed(port)); }
     else if (portUsed(port)) return VLAN_ERROR;
-    int h = N.nextHandle++;
+    int h = allocHandle();
     Handle hd{Handle::Udp, {}, {}};
     hd.u.port = port;
     N.handles[h] = std::move(hd);
@@ -932,7 +1162,7 @@ int vlan_udp_sendto(int h, uint32_t dst, uint16_t dport, const void* data, size_
         for (auto& [id, p] : N.peers) if (p.alive(t)) sendPlain(p, b);
         return int(len);
     }
-    if (dst == N.selfIp) { deliverUdp(N.selfIp, sp, dport, false, dst, (const uint8_t*)data, len); return int(len); }
+    if (dst == N.selfIp) { deliverUdp(N.selfIp, sp, dport, (const uint8_t*)data, len); return int(len); }
     for (auto& [id, p] : N.peers) if (p.ip == dst) { sendPlain(p, b); return int(len); }
     return VLAN_ERROR;
 }
@@ -948,6 +1178,7 @@ int vlan_udp_recvfrom(int h, void* buf, size_t cap, uint32_t* sip, uint16_t* spo
     if (n) std::memcpy(buf, d.d.data(), n);
     if (sip) *sip = d.ip;
     if (sport) *sport = d.port;
+    it->second.u.bytes -= std::min(it->second.u.bytes, d.d.size());
     q.pop_front();
     return int(n);
 }
@@ -956,7 +1187,7 @@ int vlan_tcp_listen(uint16_t port) {
     std::lock_guard<std::mutex> l(N.mu);
     if (!N.active || !port || N.handles.size() + N.streams.size() >= MAX_HANDLES) return VLAN_ERROR;
     for (auto& [h, hd] : N.handles) if (hd.k == Handle::Listen && hd.l.port == port) return VLAN_ERROR;
-    int h = N.nextHandle++;
+    int h = allocHandle();
     Handle hd{Handle::Listen, {}, {}};
     hd.l.port = port;
     N.handles[h] = std::move(hd);
@@ -986,8 +1217,11 @@ int vlan_tcp_connect(uint32_t dst, uint16_t dport) {
     Peer* p = nullptr;
     for (auto& [id, pp] : N.peers) if (pp.ip == dst) p = &pp;
     if (!p) return VLAN_ERROR;
+    size_t mine = 0;
+    for (auto& [sid, ss] : N.streams) mine += ss.peer == p->id && !ss.failed;
+    if (mine >= PEER_STREAMS) return VLAN_ERROR;
     Stream s;
-    s.id = N.nextHandle++;
+    s.id = allocHandle();
     s.peer = p->id; s.pip = p->ip; s.rport = dport;
     do { s.lport = N.nextEph++; if (N.nextEph < 49152) N.nextEph = 49152; } while (findStream(p->id, s.lport, dport));
     s.created = s.lastProgress = now();
@@ -1043,28 +1277,46 @@ int vlan_stream_peer(int h, uint32_t* ip, uint16_t* port) {
     return 0;
 }
 
-int vlan_selftest() {
-    // RFC 8439 2.5.2 Poly1305
-    const uint8_t key[32] = {0x85,0xd6,0xbe,0x78,0x57,0x55,0x6d,0x33,0x7f,0x44,0x52,0xfe,0x42,0xd5,0x06,0xa8,
-                             0x01,0x03,0x80,0x8a,0xfb,0x0d,0xb2,0xfd,0x4a,0xbf,0xf6,0xaf,0x41,0x49,0xf5,0x1b};
-    const char* msg = "Cryptographic Forum Research Group";
-    const uint8_t want[16] = {0xa8,0x06,0x1d,0xc1,0x30,0x51,0x36,0xc6,0xc2,0x2b,0x8b,0xaf,0x0c,0x01,0x27,0xa9};
-    uint8_t tag[16];
-    poly1305(key, (const uint8_t*)msg, std::strlen(msg), tag);
-    if (std::memcmp(tag, want, 16)) return 1;
-    // RFC 8439 2.3.2 ChaCha20 block
-    uint8_t k2[32], n2[12] = {0,0,0,9,0,0,0,0x4a,0,0,0,0}, out[64];
-    for (int i = 0; i < 32; i++) k2[i] = uint8_t(i);
-    chacha_block(k2, 1, n2, out);
-    const uint8_t first[4] = {0x10,0xf1,0xe7,0xe4};
-    if (std::memcmp(out, first, 4)) return 2;
-    // AEAD round trip + tamper detection
-    uint8_t aad[12] = {1,2,3}, pt[40];
-    for (int i = 0; i < 40; i++) pt[i] = uint8_t(i * 7);
-    auto ct = aead_seal(k2, n2, aad, 12, pt, 40);
-    std::vector<uint8_t> back;
-    if (!aead_open(k2, n2, aad, 12, ct.data(), ct.size(), back) || back.size() != 40 || std::memcmp(back.data(), pt, 40)) return 3;
-    ct[5] ^= 1;
-    if (aead_open(k2, n2, aad, 12, ct.data(), ct.size(), back)) return 4;
-    return 0;
+
+int vlan_pending_joins(VlanPendingJoin* out, int cap) {
+    std::lock_guard<std::mutex> l(N.mu);
+    if (!N.host || N.state != VLAN_CONNECTED || !out || cap <= 0) return 0;
+    int n = 0;
+    for (auto& [id, q] : N.pend) {
+        if (q.approved || n >= cap) continue;
+        out[n].id = id;
+        fingerprint(q.pk, out[n].tag);
+        n++;
+    }
+    return n;
 }
+
+bool vlan_approve(uint32_t id, bool accept) {
+    std::lock_guard<std::mutex> l(N.mu);
+    if (!N.host || N.state != VLAN_CONNECTED) return false;
+    auto it = N.pend.find(id);
+    if (it == N.pend.end() || it->second.approved) return false;
+    Pending& q = it->second;
+    double t = now();
+    if (accept) {
+        q.approved = true; q.approvedAt = t;
+        sendHostAnswer(q, t);
+    } else {
+        std::vector<uint8_t> b{H_DENY};
+        b.insert(b.end(), q.pk, q.pk + 32);
+        helloTo(q.id, b);
+        N.pend.erase(it);
+    }
+    notify();
+    return true;
+}
+
+bool vlan_kick(uint32_t member_ip) {
+    std::lock_guard<std::mutex> l(N.mu);
+    if (!N.host || N.state != VLAN_CONNECTED) return false;
+    for (auto& [id, p] : N.peers)
+        if (p.ip == member_ip) { kickPeer(p); return true; }
+    return false;
+}
+
+int vlan_selftest() { return crypto_selftest(); }

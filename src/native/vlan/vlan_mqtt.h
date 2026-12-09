@@ -32,6 +32,7 @@ private:
     std::vector<Msg> in_;
     std::vector<std::vector<uint8_t>> out_;
     std::string broker_;
+    size_t inBytes_ = 0, outBytes_ = 0;
 };
 
 }  // namespace vlan

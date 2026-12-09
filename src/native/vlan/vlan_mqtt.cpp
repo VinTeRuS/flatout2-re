@@ -1,4 +1,5 @@
 #include "vlan_mqtt.h"
+#include "vlan_parse.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -18,7 +19,9 @@ double now_s() {
 
 namespace {
 
-constexpr size_t MAX_PACKET = 16384;   // larger inbound packets are a protocol violation for us
+constexpr size_t MAX_PACKET = 4096;     // larger inbound packets are a protocol violation for us
+constexpr size_t MAX_PAYLOAD = 1500;    // our frames never exceed this
+constexpr size_t IN_BYTES_MAX = 512 * 1024, OUT_BYTES_MAX = 1024 * 1024;
 
 void putStr(std::vector<uint8_t>& b, const std::string& s) {
     b.push_back(uint8_t(s.size() >> 8)); b.push_back(uint8_t(s.size()));
@@ -99,23 +102,25 @@ void Mqtt::stop() {
     if (th_.joinable()) th_.join();
     state_ = Idle;
     std::lock_guard<std::mutex> l(mu_);
-    in_.clear(); out_.clear();
+    in_.clear(); out_.clear(); inBytes_ = outBytes_ = 0;
 }
 
 std::string Mqtt::broker() const { std::lock_guard<std::mutex> l(mu_); return broker_; }
 
 void Mqtt::publish(const std::string& topic, const uint8_t* d, size_t n) {
+    if (n > MAX_PAYLOAD || topic.size() > 200) return;
     std::vector<uint8_t> b;
     putStr(b, topic);
     b.insert(b.end(), d, d + n);
     std::lock_guard<std::mutex> l(mu_);
-    if (out_.size() < 1500) out_.push_back(packet(0x30, b));
+    if (outBytes_ + b.size() <= OUT_BYTES_MAX) { outBytes_ += b.size(); out_.push_back(packet(0x30, b)); }
 }
 
 std::vector<Mqtt::Msg> Mqtt::take() {
     std::lock_guard<std::mutex> l(mu_);
     std::vector<Msg> v;
     v.swap(in_);
+    inBytes_ = 0;
     return v;
 }
 
@@ -156,40 +161,30 @@ void Mqtt::run(std::vector<std::string> brokers, std::string id, std::vector<std
                     rx.insert(rx.end(), buf, buf + n);
                     lastRx = now_s();
                 }
-                while (rx.size() >= 2) {
-                    size_t len = 0, mul = 1, i = 1;
-                    bool complete = false, bad = false;
-                    for (; i < rx.size() && i < 5; i++) {
-                        len += size_t(rx[i] & 127) * mul;
-                        mul *= 128;
-                        if (!(rx[i] & 128)) { complete = true; i++; break; }
-                    }
-                    if (i >= 5 && !complete) bad = true;
-                    if (len > MAX_PACKET) bad = true;
-                    if (bad) { ok = false; break; }
-                    if (!complete || rx.size() < i + len) break;
-                    uint8_t type = rx[0] >> 4;
-                    const uint8_t* b = rx.data() + i;
-                    if (type == 2) {  // CONNACK
-                        if (len >= 2 && b[1] == 0) {
+                for (;;) {
+                    MqttPkt pk;
+                    int r = mqttFrame(rx.data(), rx.size(), MAX_PACKET, pk);
+                    if (r < 0) { ok = false; break; }
+                    if (r == 0) break;
+                    if (pk.type == 2) {  // CONNACK
+                        if (pk.len >= 2 && pk.body[1] == 0) {
                             online = true;
                             state_ = Online;
                             std::lock_guard<std::mutex> l(mu_);
                             broker_ = br;
                         } else ok = false;
-                    } else if (type == 3 && len >= 2) {  // PUBLISH
-                        size_t tl = size_t(b[0]) << 8 | b[1];
-                        size_t off = 2 + tl + (((rx[0] >> 1) & 3) ? 2 : 0);
-                        if (off <= len) {
-                            Msg m{std::string((const char*)b + 2, tl), std::vector<uint8_t>(b + off, b + len)};
+                    } else if (pk.type == 3) {  // PUBLISH
+                        const uint8_t *tp, *pp; size_t tl, pl;
+                        if (mqttPublish(pk, tp, tl, pp, pl) && pl <= MAX_PAYLOAD) {
+                            Msg m{std::string((const char*)tp, tl), std::vector<uint8_t>(pp, pp + pl)};
                             std::lock_guard<std::mutex> l(mu_);
-                            if (in_.size() < 3000) in_.push_back(std::move(m));
+                            if (inBytes_ + pl <= IN_BYTES_MAX && in_.size() < 512) { inBytes_ += pl; in_.push_back(std::move(m)); }
                         }
                     }
-                    rx.erase(rx.begin(), rx.begin() + long(i + len));
+                    rx.erase(rx.begin(), rx.begin() + long(pk.total));
                 }
                 std::vector<std::vector<uint8_t>> out;
-                { std::lock_guard<std::mutex> l(mu_); if (online) out.swap(out_); }
+                { std::lock_guard<std::mutex> l(mu_); if (online) { out.swap(out_); outBytes_ = 0; } }
                 for (auto& p : out) if (!sendAll(s, p)) { ok = false; break; }
                 double now = now_s();
                 if (now - lastPing > 25) { ok = ok && sendAll(s, {0xC0, 0x00}); lastPing = now; }

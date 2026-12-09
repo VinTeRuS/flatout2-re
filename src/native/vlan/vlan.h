@@ -10,13 +10,16 @@
 
 enum { VLAN_WOULDBLOCK = -1, VLAN_ERROR = -2 };
 enum { VLAN_MAX_MEMBERS = 8, VLAN_MAX_UDP = 1200 };
-enum VlanState { VLAN_IDLE = 0, VLAN_CONNECTING, VLAN_CONNECTED, VLAN_FAILED };
+enum VlanState { VLAN_IDLE = 0, VLAN_CONNECTING, VLAN_CONNECTED, VLAN_FAILED, VLAN_KICKED };
 enum VlanPath { VLAN_PATH_NONE = 0, VLAN_PATH_DIRECT, VLAN_PATH_RELAY };
 enum { VLAN_READ = 1, VLAN_WRITE = 2, VLAN_ERR = 4 };
 enum VlanStreamState { VLAN_S_CONNECTING = 0, VLAN_S_OPEN, VLAN_S_CLOSED };
 
 struct VlanMember { uint32_t ip; int is_self; int path; int rtt_ms; };   // ip: host order
-struct VlanStatus { VlanState state; int members; uint32_t self_ip; int is_host; char info[96]; };
+// tag: our own 4 character key fingerprint; the host sees the same tag next to a join request, so the
+// two players can compare it out of band. waiting: joiner is waiting for the host to approve.
+struct VlanStatus { VlanState state; int members; uint32_t self_ip; int is_host; char info[96]; char tag[8]; int waiting; };
+struct VlanPendingJoin { uint32_t id; char tag[8]; };
 
 // Room lifecycle. host: returns at once with a code ("XXXX-XXXX"); state turns CONNECTED
 // when the broker is reachable. join: state turns CONNECTED when the host accepted us.
@@ -26,6 +29,13 @@ bool vlan_host(std::string* code_out);
 bool vlan_join(const std::string& code);
 void vlan_leave();
 VlanStatus vlan_status();
+
+// Host moderation. A join does not admit anyone until the host app approves it (60 s timeout =
+// rejected, at most 3 requests wait at the same time). A kicked member is banned for the lifetime of
+// the room and its side turns VLAN_KICKED.
+int vlan_pending_joins(VlanPendingJoin* out, int cap);   // returns count (host only)
+bool vlan_approve(uint32_t id, bool accept);
+bool vlan_kick(uint32_t member_ip);                      // member virtual ip (host order)
 uint32_t vlan_self_ip();                              // 0 when not connected
 int vlan_members(VlanMember* out, int cap);           // returns count (self included)
 bool vlan_wait(int timeout_ms);                       // blocks until any event (rx, state change); false on timeout
