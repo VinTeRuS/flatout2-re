@@ -177,16 +177,16 @@ public class TouchControls extends View implements SensorEventListener {
     }
 
     private final Setting[] settings = {
-        new Setting("Разрешение", "render_height", new String[] {"540p", "720p", "900p", "1080p"},
+        new Setting(RoomUi.tr("Resolution", "Разрешение"), "render_height", new String[] {"540p", "720p", "900p", "1080p"},
                 new int[] {540, 720, 900, 1080}, true),
-        new Setting("Лимит FPS", "fps_limit", new String[] {"30", "60"}, new int[] {30, 60}, true),
-        new Setting("Руль", "ui_tilt", new String[] {"Кнопки", "Наклон"}, new int[] {0, 1}, false),
-        new Setting("Прозрачность", "ui_opacity", new String[] {"30%", "45%", "60%", "80%", "100%"},
+        new Setting(RoomUi.tr("FPS limit", "Лимит FPS"), "fps_limit", new String[] {"30", "60"}, new int[] {30, 60}, true),
+        new Setting(RoomUi.tr("Steering", "Руль"), "ui_tilt", new String[] {RoomUi.tr("Buttons", "Кнопки"), RoomUi.tr("Tilt", "Наклон")}, new int[] {0, 1}, false),
+        new Setting(RoomUi.tr("Opacity", "Прозрачность"), "ui_opacity", new String[] {"30%", "45%", "60%", "80%", "100%"},
                 new int[] {30, 45, 60, 80, 100}, false),
-        new Setting("Размер кнопок", "ui_scale", new String[] {"80%", "100%", "120%", "140%"},
+        new Setting(RoomUi.tr("Button size", "Размер кнопок"), "ui_scale", new String[] {"80%", "100%", "120%", "140%"},
                 new int[] {80, 100, 120, 140}, false),
-        new Setting("Вибрация", "ui_vibrate", new String[] {"Выкл", "Вкл"}, new int[] {0, 1}, false),
-        new Setting("Показывать FPS", "ui_fps", new String[] {"Выкл", "Вкл"}, new int[] {0, 1}, false),
+        new Setting(RoomUi.tr("Vibration", "Вибрация"), "ui_vibrate", new String[] {RoomUi.tr("Off", "Выкл"), RoomUi.tr("On", "Вкл")}, new int[] {0, 1}, false),
+        new Setting(RoomUi.tr("Show FPS", "Показывать FPS"), "ui_fps", new String[] {RoomUi.tr("Off", "Выкл"), RoomUi.tr("On", "Вкл")}, new int[] {0, 1}, false),
     };
     private static final int[] DEFAULTS = {1, 1, 0, 1, 2, 1, 0};
     private boolean panelOpen = false, restartNeeded = false;
@@ -211,7 +211,9 @@ public class TouchControls extends View implements SensorEventListener {
             text = new Paint(Paint.ANTI_ALIAS_FLAG);
     private boolean uiActive = true;  // the game shows a menu (polled from the host)
     private final RectF gearRect = new RectF(), steerZone = new RectF();
-    private int gearPointer = -1;
+    private int gearPointer = -1, onlinePointer = -1;
+    private final RectF onlineRect = new RectF();
+    private String badgeText = "";
     private final Map<Integer, Button> pointerButton = new HashMap<>();
 
     // steering zone: the one pointer steering, and the key it holds (K_LEFT, K_RIGHT or 0)
@@ -275,6 +277,11 @@ public class TouchControls extends View implements SensorEventListener {
             ui = nativeUiActive();
         } catch (UnsatisfiedLinkError e) {
             ui = true;
+        }
+        String badge = RoomUi.badge();
+        if (!badge.equals(badgeText)) {
+            badgeText = badge;
+            invalidate();
         }
         if (ui == uiActive || editing) return;
         releaseAll();  // keys held in one layout must not stay down in the other
@@ -402,6 +409,8 @@ public class TouchControls extends View implements SensorEventListener {
         }
         steerZone.set(0, h * ZONE_TOP, w * ZONE_W, h);
         gearRect.set(w - 58 * density, 12 * density, w - 14 * density, 56 * density);
+        onlineRect.set(gearRect.left - 140 * density, gearRect.top + 4 * density, gearRect.left - 10 * density,
+                gearRect.bottom - 4 * density);
         float pw = Math.min(w * 0.92f, 760 * density), ph = Math.min(h * 0.94f, 400 * density);
         panel.set((w - pw) / 2, (h - ph) / 2, (w + pw) / 2, (h + ph) / 2);
     }
@@ -575,6 +584,10 @@ public class TouchControls extends View implements SensorEventListener {
                     gearPointer = id;
                     break;
                 }
+                if (onlineVisible() && onlineRect.contains(x, y)) {
+                    onlinePointer = id;
+                    break;
+                }
                 Button hit = findButton(x, y, false);
                 if (hit != null) {
                     press(hit, id);
@@ -616,6 +629,13 @@ public class TouchControls extends View implements SensorEventListener {
                         panelOpen = true;
                         buzz();
                     }
+                } else if (id == onlinePointer) {
+                    onlinePointer = -1;
+                    if (onlineVisible() && onlineRect.contains(x, y) && getContext() instanceof Activity) {
+                        releaseAll();
+                        buzz();
+                        RoomUi.open((Activity) getContext());
+                    }
                 } else if (pointerButton.containsKey(id)) {
                     release(pointerButton.get(id));
                 } else if (id == steerPointer) {
@@ -634,6 +654,7 @@ public class TouchControls extends View implements SensorEventListener {
             case MotionEvent.ACTION_CANCEL:
                 releaseAll();
                 gearPointer = -1;
+                onlinePointer = -1;
                 break;
             default:
                 break;
@@ -809,6 +830,28 @@ public class TouchControls extends View implements SensorEventListener {
         c.drawText(label, r.centerX(), r.centerY() + 5 * density, text);
     }
 
+    /** Menu: the ONLINE button; race: only a tiny room badge (in the top-left corner, clear of the controls). */
+    private boolean onlineVisible() {
+        return uiActive || !badgeText.isEmpty();
+    }
+
+    private void drawOnline(Canvas c) {
+        if (!onlineVisible()) return;
+        if (uiActive) {
+            onlineRect.set(gearRect.left - 140 * density, gearRect.top + 4 * density, gearRect.left - 10 * density,
+                    gearRect.bottom - 4 * density);
+            drawPill(c, onlineRect, badgeText.isEmpty() ? RoomUi.tr("ONLINE", "ОНЛАЙН") : badgeText, !badgeText.isEmpty());
+        } else {
+            onlineRect.set(8 * density, 6 * density, 118 * density, 28 * density);
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(0x80000000);
+            c.drawRoundRect(onlineRect, 8 * density, 8 * density, fill);
+            text.setTextSize(11 * density);
+            text.setColor(0xff5ae06a);
+            c.drawText(badgeText, onlineRect.centerX(), onlineRect.centerY() + 4 * density, text);
+        }
+    }
+
     private void drawGear(Canvas c) {
         float cx = gearRect.centerX(), cy = gearRect.centerY(), r = gearRect.width() * 0.32f;
         edge.setStrokeWidth(2.2f * density);
@@ -851,7 +894,7 @@ public class TouchControls extends View implements SensorEventListener {
         float pad = 22 * density;
         text.setTextSize(20 * density);
         text.setColor(ACCENT);
-        c.drawText("НАСТРОЙКИ", panel.centerX(), panel.top + 36 * density, text);
+        c.drawText(RoomUi.tr("SETTINGS", "НАСТРОЙКИ"), panel.centerX(), panel.top + 36 * density, text);
         text.setTextSize(11 * density);
         text.setColor(0xffa0a0a0);
         text.setTextAlign(Paint.Align.LEFT);
@@ -898,18 +941,18 @@ public class TouchControls extends View implements SensorEventListener {
         float by = panel.bottom - 36 * density, pillW = 120 * density, gap = 10 * density;
         float cx = panel.centerX();
         layoutRect.set(cx - pillW * 2f - gap * 1.5f, by - 18 * density, cx - pillW - gap * 1.5f, by + 18 * density);
-        drawPill(c, layoutRect, "РАСКЛАДКА", false);
+        drawPill(c, layoutRect, RoomUi.tr("LAYOUT", "РАСКЛАДКА"), false);
         roomRect.set(cx - pillW - gap * 0.5f, by - 18 * density, cx - gap * 0.5f, by + 18 * density);
-        drawPill(c, roomRect, "ONLINE ROOM", false);
+        drawPill(c, roomRect, RoomUi.tr("ONLINE ROOM", "ОНЛАЙН"), false);
         closeRect.set(cx + pillW + gap * 1.5f, by - 18 * density, cx + pillW * 2f + gap * 1.5f, by + 18 * density);
-        drawPill(c, closeRect, "ЗАКРЫТЬ", false);
+        drawPill(c, closeRect, RoomUi.tr("CLOSE", "ЗАКРЫТЬ"), false);
         restartRect.set(cx + gap * 0.5f, by - 18 * density, cx + pillW + gap * 0.5f, by + 18 * density);
         if (restartNeeded) {
-            drawPill(c, restartRect, "RESTART", true);
+            drawPill(c, restartRect, RoomUi.tr("RESTART", "ПЕРЕЗАПУСК"), true);
         } else {
             text.setTextSize(11 * density);
             text.setColor(0xffa0a0a0);
-            c.drawText("* после перезапуска", restartRect.centerX(), by + 4 * density, text);
+            c.drawText(RoomUi.tr("* after restart", "* после перезапуска"), restartRect.centerX(), by + 4 * density, text);
         }
     }
 
@@ -922,7 +965,7 @@ public class TouchControls extends View implements SensorEventListener {
         float cx = getWidth() * 0.38f, top = 16 * density;  // left of centre: clear of the buttons on the top right
         text.setTextSize(15 * density);
         text.setColor(0xffffffff);
-        c.drawText("Drag the buttons, tap one to resize it", cx, top + 70 * density, text);
+        c.drawText(RoomUi.tr("Drag the buttons, tap one to resize it", "Перетащите кнопки, нажмите для размера"), cx, top + 70 * density, text);
         resetRect.set(cx - 162 * density, top, cx - 12 * density, top + 38 * density);
         doneRect.set(cx + 12 * density, top, cx + 162 * density, top + 38 * density);
         setRect.set(cx - 332 * density, top, cx - 182 * density, top + 38 * density);
@@ -967,6 +1010,7 @@ public class TouchControls extends View implements SensorEventListener {
             return;
         }
         drawGear(canvas);
+        drawOnline(canvas);
         if (showFps) drawPerf(canvas);
         if (!uiActive && !tilt) drawSteerPads(canvas);
         for (Button b : buttons) {

@@ -123,7 +123,21 @@ public class SetupActivity extends Activity {
         launch(found == app ? null : shared);
     }
 
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+    }
+
     private void launch(File gameDir) {
+        Intent game = new Intent(this, GameActivity.class);
+        String code = RoomUi.extractCode(getIntent().getDataString());  // flatout2re://join/CODE
+        if (code != null) game.putExtra("join", code);
+        if (GameActivity.running) {  // the game is already up: only hand over the invite
+            startActivity(game);
+            finish();
+            return;
+        }
         try {
             if (gameDir == null) Os.unsetenv("FO2RE_GAME");
             else Os.setenv("FO2RE_GAME", gameDir.getAbsolutePath(), true);
@@ -137,7 +151,7 @@ public class SetupActivity extends Activity {
         } catch (ErrnoException ignored) {
             // the bundled drivers are used
         }
-        startActivity(new Intent(this, GameActivity.class));
+        startActivity(game);
         finish();
     }
 

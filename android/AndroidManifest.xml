@@ -14,6 +14,7 @@
     <uses-feature android:name="android.hardware.type.pc" android:required="false" />
 
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Online rooms (virtual LAN): room signalling and UDP to the other players. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Only for a game folder in shared storage (/sdcard/FlatOut 2); asked for on the setup screen. -->
@@ -46,6 +47,14 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Room invite links. Handled here so the game-files check always comes first; the code is then handed to
+                 the running (or starting) GameActivity. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="flatout2re" android:host="join" />
             </intent-filter>
         </activity>
 

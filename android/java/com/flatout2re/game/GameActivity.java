@@ -23,6 +23,9 @@ import org.libsdl.app.SDLSurface;
 
 /** SDL's activity running the native port (libmain.so: the recompiled engine and its platform layer). */
 public class GameActivity extends SDLActivity {
+    /** True while this process hosts the game (a join link then must not touch the running game's files). */
+    static volatile boolean running;
+
     @Override
     protected String[] getLibraries() {
         boolean v80 = new java.io.File(getApplicationInfo().nativeLibraryDir, "libmain_v80.so").exists();
@@ -62,6 +65,7 @@ public class GameActivity extends SDLActivity {
      */
     @Override
     protected void onDestroy() {
+        running = false;
         if (isFinishing()) android.os.Process.killProcess(android.os.Process.myPid());
         super.onDestroy();
     }
@@ -78,11 +82,13 @@ public class GameActivity extends SDLActivity {
             // the system Vulkan driver is used
         }
         super.onCreate(savedInstanceState);
+        running = true;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);  // no dimming while playing
         // On-screen controls above SDL's surface; they feed SDL keyboard and mouse input.
         addContentView(new TouchControls(this), new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         // The author's credit: on start, and small in a corner for the whole game (it lets touches through).
+        handleJoin(getIntent());
         Toast.makeText(this, SetupActivity.CREDIT, Toast.LENGTH_LONG).show();
         TextView mark = new TextView(this);
         mark.setText(SetupActivity.CREDIT);
@@ -96,6 +102,33 @@ public class GameActivity extends SDLActivity {
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         addContentView(mark, lp);
+    }
+
+    private void handleJoin(android.content.Intent i) {
+        String code = i == null ? null : i.getStringExtra("join");
+        if (code == null) return;
+        i.removeExtra("join");
+        // after the engine's libraries and the controls are up
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> RoomUi.joinFromLink(this, code), 1500);
+    }
+
+    @Override
+    protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleJoin(intent);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        RoomUi.foreground = true;
+    }
+
+    @Override
+    protected void onPause() {
+        RoomUi.foreground = false;
+        super.onPause();
     }
 
     @Override
