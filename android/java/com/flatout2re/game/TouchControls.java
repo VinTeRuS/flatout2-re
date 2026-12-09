@@ -55,6 +55,13 @@ public class TouchControls extends View implements SensorEventListener {
     static native void nativeSetFpsLimit(int fps);
     // True while the game shows a menu (and before the exe is running).
     static native boolean nativeUiActive();
+    // The controls drawn by the native host with the game's own art (overlay.cpp): 1 ready, 0 unavailable (the
+    // player's archives lack the art), -1 not tried yet. Then Java draws the controls itself.
+    static native int nativeOverlayState();
+    // View size, then `count` controls of 8 floats: kind, id, cx, cy, hw, hh, pressed, alpha (see overlay.cpp).
+    static native void nativeOverlay(float[] data, int count);
+    // The frame's place in the window when it is pillarboxed: x, y, w, h; false when it fills the window.
+    static native boolean nativePresentRect(int[] out);
 
     private static final int INK = 0xff0b0b0b, EDGE = 0xffffffff, ACCENT = 0xffff8a1f;
     private static final int UI_POLL_MS = 100, REPEAT_FIRST_MS = 350, REPEAT_MS = 110;
@@ -210,6 +217,12 @@ public class TouchControls extends View implements SensorEventListener {
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), edge = new Paint(Paint.ANTI_ALIAS_FLAG),
             text = new Paint(Paint.ANTI_ALIAS_FLAG);
     private boolean uiActive = true;  // the game shows a menu (polled from the host)
+    private boolean nativeDraw = false;  // the native host draws the controls (see nativeOverlayState)
+    private boolean overlayHidden = true;  // the native list is empty (editor / settings panel open)
+    private final float[] overlayBuf = new float[2 + 32 * 8];
+    private final int[] presentRect = new int[4];
+    private boolean barred;  // the frame is pillarboxed: native controls must stay inside presentRect
+    private static final String[] OVERLAY_LABELS = {"GAS", "BRAKE", "NITRO", "HAND", "PAUSE", "RESET", "CAM", "LOOK"};
     private final RectF gearRect = new RectF(), steerZone = new RectF();
     private int gearPointer = -1;
     private final Map<Integer, Button> pointerButton = new HashMap<>();
@@ -268,7 +281,21 @@ public class TouchControls extends View implements SensorEventListener {
         }, UI_POLL_MS);
     }
 
+    private void pollOverlay() {
+        if (nativeDraw) return;
+        try {
+            if (nativeOverlayState() != 1) return;
+            barred = nativePresentRect(presentRect);
+        } catch (UnsatisfiedLinkError e) {
+            return;
+        }
+        nativeDraw = true;
+        layoutButtons(getWidth(), getHeight());
+        invalidate();
+    }
+
     private void pollUiMode() {
+        pollOverlay();
         boolean ui;
         try {
             ui = nativeUiActive();
@@ -400,6 +427,16 @@ public class TouchControls extends View implements SensorEventListener {
             }
         }
         steerZone.set(0, h * ZONE_TOP, w * ZONE_W, h);
+        if (nativeDraw && barred) {
+            // The game's frame is narrower than the window and the native controls are part of the frame: keep
+            // everything inside it.
+            final float l = presentRect[0], t = presentRect[1], rr = l + presentRect[2], bb = t + presentRect[3];
+            for (Button b : buttons) {
+                b.cx = Math.max(l + b.r, Math.min(rr - b.r, b.cx));
+                b.cy = Math.max(t + b.r, Math.min(bb - b.r, b.cy));
+            }
+            steerZone.set(l, Math.max(t, h * ZONE_TOP), l + presentRect[2] * ZONE_W, bb);
+        }
         gearRect.set(w - 58 * density, 12 * density, w - 14 * density, 56 * density);
         float pw = Math.min(w * 0.92f, 760 * density), ph = Math.min(h * 0.94f, 400 * density);
         panel.set((w - pw) / 2, (h - ph) / 2, (w + pw) / 2, (h + ph) / 2);
@@ -948,21 +985,72 @@ public class TouchControls extends View implements SensorEventListener {
     @Override
     protected void onDetachedFromWindow() {
         releaseAll();
+        if (nativeDraw) nativeOverlay(overlayBuf, 0);
         ((SensorManager) getContext().getSystemService(Context.SENSOR_SERVICE)).unregisterListener(this);
         super.onDetachedFromWindow();
     }
 
+    /** Hands the visible controls to the native host, which draws them with the game's art. */
+    private void sendOverlay() {
+        final float[] d = overlayBuf;
+        int n = 0, o = 2;
+        d[0] = getWidth();
+        d[1] = getHeight();
+        if (!uiActive && !tilt) {
+            float mid = steerZone.centerX(), dead = steerZone.width() * DEAD_BAND, pad = 6 * density;
+            float top = steerZone.top + pad, bottom = steerZone.bottom - pad;
+            for (int side = 0; side < 2; side++) {
+                float x0 = side == 0 ? steerZone.left + pad : mid + dead, x1 = side == 0 ? mid - dead : steerZone.right - pad;
+                boolean down = steerKey == (side == 0 ? K_LEFT : K_RIGHT);
+                o = put(d, o, 3, side, (x0 + x1) / 2, (top + bottom) / 2, (x1 - x0) / 2, (bottom - top) / 2, down);
+                n++;
+            }
+        }
+        for (Button b : buttons) {
+            if (!visible(b)) continue;
+            int kind = b.arrow != NO_ARROW ? 2 : b.menu ? 1 : 0, id = b.arrow;
+            if (kind == 1) id = b.keycode == K_OK ? 0 : 1;
+            if (kind == 0) id = Math.max(0, java.util.Arrays.asList(OVERLAY_LABELS).indexOf(b.label));
+            o = put(d, o, kind, id, b.cx, b.cy, b.r, b.r, b.pointer >= 0);
+            n++;
+        }
+        nativeOverlay(d, n);
+        overlayHidden = n == 0;
+    }
+
+    private int put(float[] d, int o, int kind, int id, float cx, float cy, float hw, float hh, boolean down) {
+        d[o] = kind;
+        d[o + 1] = id;
+        d[o + 2] = cx;
+        d[o + 3] = cy;
+        d[o + 4] = hw;
+        d[o + 5] = hh;
+        d[o + 6] = down ? 1 : 0;
+        d[o + 7] = opacity;
+        return o + 8;
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
+        if (nativeDraw && (editing || panelOpen)) {
+            if (!overlayHidden) {
+                nativeOverlay(overlayBuf, 0);
+                overlayHidden = true;
+            }
+        }
         if (editing) {
             drawEditor(canvas);
             return;
         }
         drawGear(canvas);
         if (showFps) drawPerf(canvas);
-        if (!uiActive && !tilt) drawSteerPads(canvas);
-        for (Button b : buttons) {
-            if (visible(b)) drawButton(canvas, b);
+        if (nativeDraw && !panelOpen) {
+            sendOverlay();
+        } else {
+            if (!uiActive && !tilt) drawSteerPads(canvas);
+            for (Button b : buttons) {
+                if (visible(b)) drawButton(canvas, b);
+            }
         }
         if (panelOpen) drawPanel(canvas);
     }

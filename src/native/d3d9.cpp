@@ -995,12 +995,12 @@ bool WaitForWindow(int seconds) {
 extern "C" JNIEXPORT jfloat JNICALL Java_com_flatout2re_game_TouchControls_nativeFps(JNIEnv*, jclass) {
     return native::g_fps.load(std::memory_order_relaxed);
 }
-// True while a menu is up. The guest dword at 0x8e5df4 is FlatOut 2's "UI overlay active" flag: 1 in every menu, in
-// the pause menu and on the START RACE prompt, 0 while driving (0x8da514 looks similar but is 0 on the START RACE
-// prompt, which needs OK). Until the first frame is presented the exe is not running, so report "menu".
+// True while a menu is up: byte 0x8da514 is 1 in every menu screen and the pause menu, dword 0x8da4ec is 1 in the
+// pause menu and on the START RACE prompt (which needs OK); both are 0 while driving. 0x8e5df4 also covers all three
+// but flips to 1 during the in-race song title popup, which would take the steering away mid-race. Until the first frame is presented the exe is not running, so report "menu".
 extern "C" JNIEXPORT jboolean JNICALL Java_com_flatout2re_game_TouchControls_nativeUiActive(JNIEnv*, jclass) {
     if (g_frames.load(std::memory_order_relaxed) == 0) return JNI_TRUE;
-    return *Ptr<volatile uint32_t>(0x8e5df4) != 0 ? JNI_TRUE : JNI_FALSE;
+    return (*Ptr<volatile uint8_t>(0x8da514) != 0 || *Ptr<volatile uint32_t>(0x8da4ec) != 0) ? JNI_TRUE : JNI_FALSE;
 }
 extern "C" JNIEXPORT jfloat JNICALL Java_com_flatout2re_game_TouchControls_nativeFrameMs(JNIEnv*, jclass) {
     float fps = native::g_fps.load(std::memory_order_relaxed);
@@ -1164,6 +1164,7 @@ M(IDirect3DQuery9, GetData) {
     Return(c, uint32_t(r), 4);
 }
 
+void OverlayPresent(IDirect3DDevice9* dev);  // overlay.cpp
 void RtLog();
 void ApiLog(uint64_t frame);
 void GpuFrame(IDirect3DDevice9* dev, uint64_t frame);
@@ -1255,6 +1256,7 @@ M(IDirect3DDevice9, Present) {
         }
     }
 #endif
+    OverlayPresent(dev);
     MaybeScreenshot(dev);
     GpuFrame(dev, frame);
     RECT bars;
