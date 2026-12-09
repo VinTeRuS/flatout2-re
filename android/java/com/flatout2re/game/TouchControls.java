@@ -43,9 +43,9 @@ import java.util.Map;
  * The layout follows the game by itself: nativeUiActive() reads the game's "UI overlay active" flag (0x8e5df4).
  *  - Menu (also the in-race pause menu): a D-pad (arrows auto-repeat while held), OK (Enter) and BACK (Esc).
  *    A swipe on empty screen sends one arrow tap.
- *  - Race: one steering zone on the left (finger left / right of its centre = steer left / right), GAS / BRAKE /
- *    NITRO / HANDBRAKE on the right (a thumb sliding between them switches), PAUSE / RESET / CAM / LOOK on top.
- *    With "Steering: tilt" the accelerometer presses the steering keys instead of the zone.
+ *  - Race: buttons in the black bars beside the 16:9 picture. Left: big steer buttons (a thumb slides between them),
+ *    PAUSE / RESET / LOOK above. Right: GAS / BRAKE / NITRO / HANDBRAKE (sliding switches too), CAM on top.
+ *    With "Steering: tilt" the accelerometer presses the steering keys and the steer buttons hide.
  * The gear opens the settings panel; from there the layout editor lets the player drag every button.
  */
 public class TouchControls extends View implements SensorEventListener {
@@ -62,8 +62,6 @@ public class TouchControls extends View implements SensorEventListener {
     private static final int UI_POLL_MS = 100, REPEAT_FIRST_MS = 350, REPEAT_MS = 110;
     private static final float SWIPE_MIN_DP = 48;
     private static final long SWIPE_MAX_MS = 600;
-    // Steering zone: the left part of the screen below the top strip; a dead band around its centre presses nothing.
-    private static final float ZONE_W = 0.42f, ZONE_TOP = 0.18f, DEAD_BAND = 0.06f;
 
     /*
      * KEY MAP: the one place that decides which keyboard key each on-screen button sends (Android keycode, SDL maps
@@ -92,7 +90,7 @@ public class TouchControls extends View implements SensorEventListener {
         final boolean repeat;    // auto-repeats while held (menu arrows)
         final boolean fromRight, fromBottom;
         final float dx, dy, sizeDp;
-        final float fx, fy;      // default place as fractions of the view (race layout); -1: use dx / dy
+        final float fx, fy;      // fy: race height as a fraction of the view
         float customX = -1, customY = -1;
         float size = 1;  // the layout editor's per-button size factor
         float cx, cy, r;
@@ -127,27 +125,30 @@ public class TouchControls extends View implements SensorEventListener {
         }
     }
 
-    private static Button race(String id, String label, int key, boolean slide, float fx, float fy, float size) {
-        return new Button(id, label, key, NO_ARROW, false, slide, false, false, 0, false, 0, size, fx, fy);
+    /** A race button in a side column: fromRight picks the column, off moves it inwards (dp), fy is its height. */
+    private static Button race(String id, String label, int key, int arrow, boolean slide, boolean fromRight,
+            float off, float fy, float size) {
+        return new Button(id, label, key, arrow, false, slide, false, fromRight, off, false, 0, size, 0, fy);
     }
 
     private static Button menuArrow(String id, int key, int arrow, float dx, float dy) {
         return new Button(id, "", key, arrow, true, false, true, false, dx, true, dy, 34, -1, -1);
     }
 
-    // Race layout (fractions of the view; sizes in dp * the size setting), planned around the game's HUD: POSITION
-    // top-left, LAP top-right, minimap left-middle, speedometer bottom-right (~22% x 30%), driver name bottom-left.
-    // So the cluster sits just left of the speedometer (GAS big, BRAKE to its left, NITRO / HAND above them), the
-    // four top buttons and the gear sit in the clear top centre, and the right edge above the speedometer is free.
+    // Race layout: the game draws 16:9 in the middle of a wide phone, so the buttons live in the black side bars
+    // (and the corners next to them), off the car and the HUD. Left: PAUSE / RESET / LOOK, then the two big steering
+    // buttons at the bottom. Right: CAM, HAND, BRAKE with NITRO beside it, GAS at the bottom.
     private final Button[] buttons = {
-        race("GAS", "GAS", K_GAS, true, 0.70f, 0.80f, 52),
-        race("BRAKE", "BRAKE", K_BRAKE, true, 0.565f, 0.84f, 42),
-        race("NITRO", "NITRO", K_NITRO, true, 0.70f, 0.50f, 34),
-        race("HAND", "HAND", K_HANDBRAKE, true, 0.565f, 0.55f, 34),
-        race("PAUSE", "PAUSE", K_PAUSE, false, 0.36f, 0.08f, 22),
-        race("RESET", "RESET", K_RESET, false, 0.44f, 0.08f, 22),
-        race("CAM", "CAM", K_CAM, false, 0.56f, 0.08f, 22),
-        race("LOOK", "LOOK", K_LOOK, false, 0.64f, 0.08f, 22),
+        race("S_LEFT", "", K_LEFT, A_LEFT, true, false, 0, 0.82f, 40),
+        race("S_RIGHT", "", K_RIGHT, A_RIGHT, true, false, 96, 0.82f, 40),
+        race("GAS", "GAS", K_GAS, NO_ARROW, true, true, 0, 0.84f, 42),
+        race("BRAKE", "BRAKE", K_BRAKE, NO_ARROW, true, true, 0, 0.60f, 34),
+        race("NITRO", "N2O", K_NITRO, NO_ARROW, true, true, 84, 0.50f, 28),
+        race("HAND", "HAND", K_HANDBRAKE, NO_ARROW, true, true, 0, 0.37f, 28),
+        race("CAM", "CAM", K_CAM, NO_ARROW, false, true, 0, 0.12f, 21),
+        race("PAUSE", "II", K_PAUSE, NO_ARROW, false, false, 0, 0.12f, 21),
+        race("RESET", "RESET", K_RESET, NO_ARROW, false, false, 0, 0.31f, 21),
+        race("LOOK", "LOOK", K_LOOK, NO_ARROW, false, false, 0, 0.50f, 21),
         menuArrow("M_UP", K_UP, A_UP, 130, 182),
         menuArrow("M_DOWN", K_DOWN, A_DOWN, 130, 38),
         menuArrow("M_LEFT", K_LEFT, A_LEFT, 58, 110),
@@ -186,14 +187,14 @@ public class TouchControls extends View implements SensorEventListener {
                 new int[] {540, 720, 900, 1080}, true),
         new Setting(RoomLink.tr("FPS limit", "Лимит FPS"), "fps_limit", new String[] {"30", "60"}, new int[] {30, 60}, true),
         new Setting(RoomLink.tr("Steering", "Руль"), "ui_tilt", new String[] {RoomLink.tr("Buttons", "Кнопки"), RoomLink.tr("Tilt", "Наклон")}, new int[] {0, 1}, false),
-        new Setting(RoomLink.tr("Opacity", "Прозрачность"), "ui_opacity", new String[] {"30%", "45%", "60%", "80%", "100%"},
+        new Setting(RoomLink.tr("Opacity", "Прозрачность"), "ui_alpha", new String[] {"30%", "45%", "60%", "80%", "100%"},
                 new int[] {30, 45, 60, 80, 100}, false),
         new Setting(RoomLink.tr("Button size", "Размер кнопок"), "ui_scale", new String[] {"80%", "100%", "120%", "140%"},
                 new int[] {80, 100, 120, 140}, false),
         new Setting(RoomLink.tr("Vibration", "Вибрация"), "ui_vibrate", new String[] {RoomLink.tr("Off", "Выкл"), RoomLink.tr("On", "Вкл")}, new int[] {0, 1}, false),
         new Setting(RoomLink.tr("Show FPS", "Показывать FPS"), "ui_fps", new String[] {RoomLink.tr("Off", "Выкл"), RoomLink.tr("On", "Вкл")}, new int[] {0, 1}, false),
     };
-    private static final int[] DEFAULTS = {1, 1, 0, 1, 2, 1, 0};
+    private static final int[] DEFAULTS = {1, 1, 0, 3, 1, 1, 0};
     private boolean panelOpen = false, restartNeeded = false;
     private final RectF panel = new RectF(), restartRect = new RectF(), closeRect = new RectF(),
             layoutRect = new RectF();
@@ -216,12 +217,10 @@ public class TouchControls extends View implements SensorEventListener {
             glow = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
     private boolean uiActive = true;  // the game shows a menu (polled from the host)
-    private final RectF gearRect = new RectF(), steerZone = new RectF();
+    private final RectF gearRect = new RectF();
     private int gearPointer = -1;
     private final Map<Integer, Button> pointerButton = new HashMap<>();
 
-    // steering zone: the one pointer steering, and the key it holds (K_LEFT, K_RIGHT or 0)
-    private int steerPointer = -1, steerKey = 0;
     // menu swipe: the pointer, where and when it went down
     private int swipePointer = -1;
     private float swipeX, swipeY;
@@ -363,9 +362,9 @@ public class TouchControls extends View implements SensorEventListener {
 
     private void loadLayout() {
         for (Button b : buttons) {
-            b.customX = prefs.getFloat("ui3pos" + b.id + "x", -1);
-            b.customY = prefs.getFloat("ui3pos" + b.id + "y", -1);
-            b.size = prefs.getFloat("ui3size" + b.id, 1);
+            b.customX = prefs.getFloat("ui4pos" + b.id + "x", -1);
+            b.customY = prefs.getFloat("ui4pos" + b.id + "y", -1);
+            b.size = prefs.getFloat("ui4size" + b.id, 1);
         }
     }
 
@@ -373,8 +372,8 @@ public class TouchControls extends View implements SensorEventListener {
         int w = Math.max(1, getWidth()), h = Math.max(1, getHeight());
         SharedPreferences.Editor ed = prefs.edit();
         for (Button b : buttons) {
-            ed.putFloat("ui3size" + b.id, b.size);
-            if (b.customX >= 0) ed.putFloat("ui3pos" + b.id + "x", b.cx / w).putFloat("ui3pos" + b.id + "y", b.cy / h);
+            ed.putFloat("ui4size" + b.id, b.size);
+            if (b.customX >= 0) ed.putFloat("ui4pos" + b.id + "x", b.cx / w).putFloat("ui4pos" + b.id + "y", b.cy / h);
         }
         ed.apply();
     }
@@ -384,7 +383,7 @@ public class TouchControls extends View implements SensorEventListener {
         for (Button b : buttons) {
             b.customX = b.customY = -1;
             b.size = 1;
-            ed.remove("ui3pos" + b.id + "x").remove("ui3pos" + b.id + "y").remove("ui3size" + b.id);
+            ed.remove("ui4pos" + b.id + "x").remove("ui4pos" + b.id + "y").remove("ui4size" + b.id);
         }
         selected = null;
         ed.apply();
@@ -399,14 +398,17 @@ public class TouchControls extends View implements SensorEventListener {
 
     private void layoutButtons(int w, int h) {
         final float u = density * scale;
+        // the black bars beside the game's 16:9 picture; no bars (or narrow ones): a column hugging the edge
+        final float bar = Math.max(0, (w - Math.min(w, h * 16f / 9f)) / 2);
         for (Button b : buttons) {
             b.r = b.sizeDp * u * b.size;
             if (b.customX >= 0) {
                 b.cx = b.customX * w;
                 b.cy = b.customY * h;
             } else {
-                if (b.fx >= 0) {
-                    b.cx = b.fx * w;
+                if (!b.menu) {
+                    float col = Math.max(bar / 2, b.r + 8 * density) + b.dx * u;
+                    b.cx = b.fromRight ? w - col : col;
                     b.cy = b.fy * h;
                 } else {
                     b.cx = b.fromRight ? w - b.dx * u : b.dx * u;
@@ -414,7 +416,6 @@ public class TouchControls extends View implements SensorEventListener {
                 }
             }
         }
-        steerZone.set(0, h * ZONE_TOP, w * ZONE_W, h);
         placeGear(w);
         float pw = Math.min(w * 0.92f, 760 * density), ph = Math.min(h * 0.94f, 400 * density);
         panel.set((w - pw) / 2, (h - ph) / 2, (w + pw) / 2, (h + ph) / 2);
@@ -457,30 +458,15 @@ public class TouchControls extends View implements SensorEventListener {
         postDelayed(() -> key(keycode, false), 60);
     }
 
-    /** Holds the steering key for dir (-1 left, 1 right, 0 none), releasing the previous one first. */
-    private void setSteer(int dir) {
-        int k = dir < 0 ? K_LEFT : dir > 0 ? K_RIGHT : 0;
-        if (k == steerKey) return;
-        if (steerKey != 0) key(steerKey, false);
-        steerKey = k;
-        if (k != 0) key(k, true);
-    }
-
-    /** Steer by which side of the zone's centre line x is on; the dead band around it presses nothing. */
-    private void steerAt(float x) {
-        float c = steerZone.centerX(), dead = steerZone.width() * DEAD_BAND;
-        setSteer(x < c - dead ? -1 : x > c + dead ? 1 : 0);
-    }
 
     private void releaseAll() {
         for (Button b : buttons) if (b.pointer >= 0) release(b);
         setTilt(false, false);
-        setSteer(0);
-        steerPointer = swipePointer = -1;
+        swipePointer = -1;
     }
 
     private boolean visible(Button b) {
-        return b.menu == uiActive;
+        return b.menu == uiActive && !(tilt && (b.keycode == K_LEFT || b.keycode == K_RIGHT) && !b.menu);
     }
 
     /** The visible free button nearest to the point (the D-pad's hit areas overlap a little). */
@@ -605,9 +591,6 @@ public class TouchControls extends View implements SensorEventListener {
                         swipeY = y;
                         swipeTime = e.getEventTime();
                     }
-                } else if (!tilt && steerPointer < 0 && steerZone.contains(x, y)) {
-                    steerPointer = id;
-                    steerAt(x);
                 }
                 break;
             }
@@ -622,8 +605,6 @@ public class TouchControls extends View implements SensorEventListener {
                             release(held);
                             press(next, pid);
                         }
-                    } else if (pid == steerPointer) {
-                        steerAt(e.getX(i));  // keeps steering even when the finger leaves the zone
                     }
                 }
                 break;
@@ -638,9 +619,6 @@ public class TouchControls extends View implements SensorEventListener {
                     }
                 } else if (pointerButton.containsKey(id)) {
                     release(pointerButton.get(id));
-                } else if (id == steerPointer) {
-                    steerPointer = -1;
-                    setSteer(0);
                 } else if (id == swipePointer) {
                     swipePointer = -1;
                     float mx = x - swipeX, my = y - swipeY, min = SWIPE_MIN_DP * density;
@@ -773,25 +751,25 @@ public class TouchControls extends View implements SensorEventListener {
     private void paintButton(Canvas c, Button b, float bx, float by, boolean down) {
         hexagon(bx, by, b.r);
         fill.setStyle(Paint.Style.FILL);
-        fill.setColor(alpha(down ? 0xd0f7941d : 0xa00b0b0b, 1f));
+        fill.setColor(alpha(down ? 0xf0f7941d : 0xc8000000, 1f));
         c.drawPath(path, fill);
-        glow.setStrokeWidth(4 * density);
-        glow.setColor(alpha(down ? ORANGE : ACCENT, down ? 1f : 0.55f));
+        glow.setStrokeWidth(7 * density);
+        glow.setColor(alpha(down ? ORANGE : ACCENT, down ? 1f : 0.6f));
         c.drawPath(path, glow);
-        edge.setStrokeWidth(1.8f * density);
-        edge.setColor(alpha(down ? 0xffffe8c0 : ACCENT, 1f));
+        edge.setStrokeWidth(3.2f * density);
+        edge.setColor(alpha(down ? 0xffffffff : ACCENT, 1f));
         c.drawPath(path, edge);
-        hexagon(bx, by, b.r * 0.78f);
-        edge.setStrokeWidth(0.8f * density);
-        edge.setColor(alpha(ACCENT_DIM, 0.9f));
+        hexagon(bx, by, b.r * 0.80f);
+        edge.setStrokeWidth(1.2f * density);
+        edge.setColor(alpha(down ? 0xffffe8c0 : ACCENT_DIM, 1f));
         c.drawPath(path, edge);
         if (b.arrow != NO_ARROW) {
-            fill.setColor(alpha(down ? 0xffffffff : LABEL, 1f));
-            drawArrow(c, bx, by, b.r * 0.36f, b.arrow);
+            fill.setColor(alpha(down ? 0xffffffff : ACCENT, 1f));
+            drawArrow(c, bx, by, b.r * 0.42f, b.arrow);
             return;
         }
-        text.setTextSize(Math.min(14 * density, b.r * (b.label.length() > 4 ? 0.30f : 0.42f)));
-        text.setColor(alpha(down ? 0xffffffff : LABEL, 1f));
+        text.setTextSize(Math.min(22 * density, b.r * (b.label.length() > 4 ? 0.36f : 0.46f)));
+        text.setColor(alpha(0xffffffff, 1f));
         c.drawText(b.label, bx, by + text.getTextSize() * 0.36f, text);
     }
 
@@ -824,48 +802,6 @@ public class TouchControls extends View implements SensorEventListener {
         c.drawPath(arrow, fill);
     }
 
-    /**
-     * The steering zone as two long hexagon pads with bracket corners and the dead band between them; the held side
-     * fills orange. The fill is light so the game's minimap and driver name stay readable underneath.
-     */
-    private void drawSteerPads(Canvas c) {
-        float mid = steerZone.centerX(), dead = steerZone.width() * DEAD_BAND, pad = 6 * density;
-        float top = steerZone.top + pad, bottom = steerZone.bottom - pad;
-        for (int side = -1; side <= 1; side += 2) {
-            boolean left = side < 0, down = steerKey == (left ? K_LEFT : K_RIGHT);
-            RectF r = left ? new RectF(steerZone.left + pad, top, mid - dead, bottom)
-                    : new RectF(mid + dead, top, steerZone.right - pad, bottom);
-            float cut = Math.min(r.height() * 0.22f, r.width() * 0.3f), my = r.centerY();
-            path.reset();  // an elongated hexagon: the outer edge is pointed, the inner edge is flat
-            if (left) {
-                path.moveTo(r.left + cut, r.top);
-                path.lineTo(r.right, r.top);
-                path.lineTo(r.right, r.bottom);
-                path.lineTo(r.left + cut, r.bottom);
-                path.lineTo(r.left, my + cut);
-                path.lineTo(r.left, my - cut);
-            } else {
-                path.moveTo(r.left, r.top);
-                path.lineTo(r.right - cut, r.top);
-                path.lineTo(r.right, my - cut);
-                path.lineTo(r.right, my + cut);
-                path.lineTo(r.right - cut, r.bottom);
-                path.lineTo(r.left, r.bottom);
-            }
-            path.close();
-            fill.setStyle(Paint.Style.FILL);
-            fill.setColor(alpha(down ? 0xd0f7941d : 0x40000000, 0.8f));
-            c.drawPath(path, fill);
-            edge.setStrokeWidth(1.4f * density);
-            edge.setColor(alpha(down ? 0xffffe8c0 : ACCENT, 0.8f));
-            c.drawPath(path, edge);
-            edge.setStrokeWidth(2 * density);
-            edge.setColor(alpha(ACCENT, 1f));
-            brackets(c, r, 18 * density, edge);
-            fill.setColor(alpha(down ? 0xffffffff : LABEL, 0.9f));
-            drawArrow(c, r.centerX(), r.centerY(), Math.min(r.width(), r.height()) * 0.16f, left ? A_LEFT : A_RIGHT);
-        }
-    }
 
     /** A bracket-cornered plate with a label (settings panel and editor). */
     private void drawPill(Canvas c, RectF r, String label, boolean active) {
@@ -985,7 +921,6 @@ public class TouchControls extends View implements SensorEventListener {
 
     private void drawEditor(Canvas c) {
         c.drawColor(0x66000000);
-        if (!editMenu && !tilt) drawSteerPads(c);  // for context; the zone itself is fixed
         for (Button b : buttons) {
             if (visibleInEditor(b)) drawButton(c, b);
         }
@@ -1039,7 +974,6 @@ public class TouchControls extends View implements SensorEventListener {
         }
         drawGear(canvas);
         if (showFps) drawPerf(canvas);
-        if (!uiActive && !tilt) drawSteerPads(canvas);
         for (Button b : buttons) {
             if (visible(b)) drawButton(canvas, b);
         }
