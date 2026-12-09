@@ -12,6 +12,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
+#include <map>
+#include <mutex>
+#include <vector>
 #include <cctype>
 #include <cstring>
 #include <cwctype>
@@ -452,6 +457,27 @@ F(DirectSoundCaptureCreate8) {
 
 // ---------------------------------------------------------------- Winsock on BSD sockets
 thread_local uint32_t t_wsa_error = 0;
+static std::string HexHead(uint32_t addr, size_t n) {
+    std::string out;
+    const uint8_t* p = Ptr<uint8_t>(addr);
+    char b[4];
+    for (size_t i = 0; i < n && i < 40; ++i) { snprintf(b, sizeof(b), "%02x", p[i]); out += b; }
+    return out;
+}
+
+// FO2RE_TRACE_NET=1: log the guest's Winsock traffic (addresses, sizes) for LAN tunnelling work.
+static bool NetTrace() {
+    static const bool on = getenv("FO2RE_TRACE_NET") != nullptr;
+    return on;
+}
+static const char* SockAddrStr(uint32_t addr, char* buf, size_t n) {
+    if (!addr) { snprintf(buf, n, "-"); return buf; }
+    uint16_t fam = uint16_t(R32(addr) & 0xffff);
+    if (fam != 2) { snprintf(buf, n, "fam%u", fam); return buf; }
+    const uint8_t* p = Ptr<uint8_t>(addr);
+    snprintf(buf, n, "%u.%u.%u.%u:%u", p[4], p[5], p[6], p[7], p[2] << 8 | p[3]);
+    return buf;
+}
 
 uint32_t WsaError(int e) {
     switch (e) {
@@ -506,33 +532,64 @@ F(WSACleanup) { Return(c, 0, 0); }
 F(WSAGetLastError) { Return(c, t_wsa_error, 0); }
 F(socket) {
     int type = int(Arg(c, 1)), proto = int(Arg(c, 2));
-    SockResult(c, ::socket(int(Arg(c, 0)), type, proto), 3);
+    long r = ::socket(int(Arg(c, 0)), type, proto);
+    // test only: two instances on one machine can share the UDP ports
+    if (r >= 0 && type == 2 && getenv("FO2RE_NET_REUSE")) {
+        int one = 1;
+        ::setsockopt(int(r), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    }
+    if (NetTrace()) Log("net: socket(af %u, type %d, proto %d) = %ld", Arg(c, 0), type, proto, r);
+    SockResult(c, r, 3);
 }
-F(closesocket) { SockResult(c, ::close(int(Arg(c, 0))), 1); }
-F(bind) { SockResult(c, ::bind(int(Arg(c, 0)), Ptr<sockaddr>(Arg(c, 1)), socklen_t(Arg(c, 2))), 3); }
+static void DropPending(int fd);
+F(closesocket) {
+    DropPending(int(Arg(c, 0)));
+    SockResult(c, ::close(int(Arg(c, 0))), 1);
+}
+F(bind) {
+    long r = ::bind(int(Arg(c, 0)), Ptr<sockaddr>(Arg(c, 1)), socklen_t(Arg(c, 2)));
+    if (NetTrace()) { char b[48]; Log("net: bind(%u, %s) = %ld", Arg(c, 0), SockAddrStr(Arg(c, 1), b, 48), r); }
+    SockResult(c, r, 3);
+}
 F(connect) {
     long r = ::connect(int(Arg(c, 0)), Ptr<sockaddr>(Arg(c, 1)), socklen_t(Arg(c, 2)));
+    if (NetTrace()) { char b[48]; Log("net: connect(%u, %s) = %ld", Arg(c, 0), SockAddrStr(Arg(c, 1), b, 48), r); }
     if (r < 0 && errno == EINPROGRESS) errno = EWOULDBLOCK;
     SockResult(c, r, 3);
 }
-F(listen) { SockResult(c, ::listen(int(Arg(c, 0)), int(Arg(c, 1))), 2); }
+F(listen) {
+    if (NetTrace()) Log("net: listen(%u, %u)", Arg(c, 0), Arg(c, 1));
+    SockResult(c, ::listen(int(Arg(c, 0)), int(Arg(c, 1))), 2);
+}
 F(accept) {
     socklen_t len = Arg(c, 2) ? socklen_t(R32(Arg(c, 2))) : 0;
     long r = ::accept(int(Arg(c, 0)), Ptr<sockaddr>(Arg(c, 1)), Arg(c, 2) ? &len : nullptr);
     if (r >= 0 && Arg(c, 2)) W32(Arg(c, 2), len);
+    if (NetTrace() && r >= 0) { char b[48]; Log("net: accept(%u) = %ld from %s", Arg(c, 0), r, SockAddrStr(Arg(c, 1), b, 48)); }
     SockResult(c, r, 3);
 }
-F(send) { SockResult(c, ::send(int(Arg(c, 0)), Ptr<void>(Arg(c, 1)), Arg(c, 2), MSG_NOSIGNAL), 4); }
-F(recv) { SockResult(c, ::recv(int(Arg(c, 0)), Ptr<void>(Arg(c, 1)), Arg(c, 2), int(Arg(c, 3)) & 2), 4); }
+F(send) {
+    long r = ::send(int(Arg(c, 0)), Ptr<void>(Arg(c, 1)), Arg(c, 2), MSG_NOSIGNAL);
+    if (NetTrace()) Log("net: send(%u, %u bytes) = %ld", Arg(c, 0), Arg(c, 2), r);
+    SockResult(c, r, 4);
+}
+F(recv) {
+    long r = ::recv(int(Arg(c, 0)), Ptr<void>(Arg(c, 1)), Arg(c, 2), int(Arg(c, 3)) & 2);
+    if (NetTrace() && r > 0) Log("net: recv(%u) = %ld", Arg(c, 0), r);
+    SockResult(c, r, 4);
+}
 F(sendto) {
-    SockResult(c, ::sendto(int(Arg(c, 0)), Ptr<void>(Arg(c, 1)), Arg(c, 2), MSG_NOSIGNAL, Ptr<sockaddr>(Arg(c, 4)),
-                           socklen_t(Arg(c, 5))), 6);
+    long r = ::sendto(int(Arg(c, 0)), Ptr<void>(Arg(c, 1)), Arg(c, 2), MSG_NOSIGNAL, Ptr<sockaddr>(Arg(c, 4)),
+                      socklen_t(Arg(c, 5)));
+    if (NetTrace()) { char b[48]; Log("net: sendto(%u, %u bytes, %s) = %ld [%s]", Arg(c, 0), Arg(c, 2), SockAddrStr(Arg(c, 4), b, 48), r, HexHead(Arg(c, 1), Arg(c, 2)).c_str()); }
+    SockResult(c, r, 6);
 }
 F(recvfrom) {
     socklen_t len = Arg(c, 5) ? socklen_t(R32(Arg(c, 5))) : 0;
     long r = ::recvfrom(int(Arg(c, 0)), Ptr<void>(Arg(c, 1)), Arg(c, 2), int(Arg(c, 3)) & 2, Ptr<sockaddr>(Arg(c, 4)),
                         Arg(c, 5) ? &len : nullptr);
     if (r >= 0 && Arg(c, 5)) W32(Arg(c, 5), len);
+    if (NetTrace() && r > 0) { char b[48]; Log("net: recvfrom(%u) = %ld from %s", Arg(c, 0), r, SockAddrStr(Arg(c, 4), b, 48)); }
     SockResult(c, r, 6);
 }
 F(ioctlsocket) {
@@ -581,6 +638,7 @@ F(setsockopt) {
     }
     int v = 0;
     memcpy(&v, Ptr<void>(Arg(c, 3)), Arg(c, 4) < 4 ? Arg(c, 4) : 4);
+    if (NetTrace()) Log("net: setsockopt(%u, level %x, opt %x, val %d)", Arg(c, 0), Arg(c, 1), Arg(c, 2), v);
     SockResult(c, ::setsockopt(int(Arg(c, 0)), hl, ho, &v, sizeof(v)), 5);
 }
 F(getsockopt) {
@@ -655,10 +713,12 @@ F(__WSAFDIsSet) {
 F(gethostname) {
     char buf[256];
     if (::gethostname(buf, sizeof(buf)) != 0) strcpy(buf, "localhost");
+    if (NetTrace()) Log("net: gethostname = %s", buf);
     PutString(Arg(c, 0), Arg(c, 1), buf);
     Return(c, 0, 2);
 }
 F(gethostbyname) {
+    if (NetTrace()) Log("net: gethostbyname(%s)", Str(Arg(c, 0)));
     struct addrinfo hints = {}, *res = nullptr;
     hints.ai_family = AF_INET;
     if (getaddrinfo(Str(Arg(c, 0)), nullptr, &hints, &res) != 0 || !res) {
@@ -701,6 +761,163 @@ F(ntohs) { Return(c, uint32_t(__builtin_bswap16(uint16_t(Arg(c, 0)))), 1); }
 F(htonl) { Return(c, __builtin_bswap32(Arg(c, 0)), 1); }
 F(ntohl) { Return(c, __builtin_bswap32(Arg(c, 0)), 1); }
 
+// ---- overlapped UDP (WSASendTo / WSARecvFrom + WSAWaitForMultipleEvents) ----
+// The game's LAN transport posts WSARecvFrom with an OVERLAPPED + event per socket and waits for the events.
+// Sends complete at once; a receive with no datagram is parked here and completed by the waiting thread.
+struct PendingRecv {
+    int fd;
+    uint32_t buf, len, from, fromlen, event;
+    bool done = false;
+    long bytes = 0;
+    uint32_t err = 0;
+};
+static std::mutex g_pend_mutex;
+static std::map<uint32_t, PendingRecv> g_pending;  // by guest OVERLAPPED address
+
+static long RecvInto(PendingRecv& p) {
+    socklen_t fl = p.fromlen ? socklen_t(R32(p.fromlen)) : 0;
+    long r = ::recvfrom(p.fd, Ptr<void>(p.buf), p.len, MSG_DONTWAIT, p.from ? Ptr<sockaddr>(p.from) : nullptr, p.fromlen ? &fl : nullptr);
+    if (r >= 0 && p.fromlen) W32(p.fromlen, fl);
+    if (r > 0 && NetTrace()) {
+        char b[48];
+        Log("net: overlapped recvfrom(%d) = %ld from %s [%s]", p.fd, r, SockAddrStr(p.from, b, 48), HexHead(p.buf, size_t(r)).c_str());
+    }
+    return r;
+}
+static void DropPending(int fd) {
+    std::lock_guard<std::mutex> lock(g_pend_mutex);
+    for (auto it = g_pending.begin(); it != g_pending.end();) it = it->second.fd == fd ? g_pending.erase(it) : std::next(it);
+}
+F(WSACreateEvent) { Return(c, NewManualEvent(), 0); }
+F(WSACloseEvent) { Return(c, 1, 1); }
+F(WSAResetEvent) {
+    ResetEventHandle(Arg(c, 0));
+    Return(c, 1, 1);
+}
+F(WSASendTo) {
+    // s, WSABUF*, count, &sent, flags, to, tolen, overlapped, routine
+    std::string data;
+    for (uint32_t i = 0; i < Arg(c, 2); ++i) {
+        uint32_t len = R32(Arg(c, 1) + 8 * i), p = R32(Arg(c, 1) + 8 * i + 4);
+        data.append(Ptr<char>(p), len);
+    }
+    long r = ::sendto(int(Arg(c, 0)), data.data(), data.size(), MSG_NOSIGNAL, Ptr<sockaddr>(Arg(c, 5)), socklen_t(Arg(c, 6)));
+    if (NetTrace()) {
+        char b[48], h[100] = "";
+        for (size_t i = 0; i < data.size() && i < 40; ++i) snprintf(h + 2 * i, 4, "%02x", uint8_t(data[i]));
+        Log("net: WSASendTo(%u, %zu bytes, %s) = %ld [%s]", Arg(c, 0), data.size(), SockAddrStr(Arg(c, 5), b, 48), r, h);
+    }
+    if (r >= 0 && Arg(c, 3)) W32(Arg(c, 3), uint32_t(r));
+    SockResult(c, r < 0 ? -1 : 0, 9);
+}
+F(WSARecvFrom) {
+    // s, WSABUF*, count, &recvd, &flags, from, &fromlen, overlapped, routine
+    PendingRecv p{int(Arg(c, 0)), R32(Arg(c, 1) + 4), R32(Arg(c, 1)), Arg(c, 5), Arg(c, 6), 0};
+    uint32_t ov = Arg(c, 7);
+    if (ov) p.event = R32(ov + 0x10);
+    long r = RecvInto(p);
+    if (r >= 0) {
+        if (Arg(c, 3)) W32(Arg(c, 3), uint32_t(r));
+        if (Arg(c, 4)) W32(Arg(c, 4), 0);
+        SockResult(c, 0, 9);
+        return;
+    }
+    if ((errno == EWOULDBLOCK || errno == EAGAIN) && ov) {
+        std::lock_guard<std::mutex> lock(g_pend_mutex);
+        g_pending[ov] = p;
+        if (NetTrace()) Log("net: WSARecvFrom(%d) pending, buf %u bytes", p.fd, p.len);
+        t_wsa_error = 997;  // WSA_IO_PENDING
+        Return(c, 0xffffffffu, 9);
+        return;
+    }
+    SockResult(c, -1, 9);
+}
+F(WSAWaitForMultipleEvents) {
+    uint32_t n = Arg(c, 0), handles = Arg(c, 1), timeout = Arg(c, 3);
+    if (NetTrace()) { static std::atomic<int> k{0}; if (k++ < 5) Log("net: WSAWaitForMultipleEvents(%u events, timeout %u)", n, timeout); }
+    auto start = std::chrono::steady_clock::now();
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(g_pend_mutex);
+            std::vector<pollfd> fds;
+            std::vector<uint32_t> keys;
+            for (auto& [ov, p] : g_pending) {
+                if (p.done) continue;
+                bool wanted = false;
+                for (uint32_t i = 0; i < n; ++i) wanted |= R32(handles + 4 * i) == p.event;
+                if (!wanted) continue;
+                fds.push_back({p.fd, POLLIN, 0});
+                keys.push_back(ov);
+            }
+            if (!fds.empty()) {
+                ::poll(fds.data(), fds.size(), 0);
+                for (size_t k = 0; k < fds.size(); ++k) {
+                    if (!(fds[k].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+                    PendingRecv& p = g_pending[keys[k]];
+                    long r = RecvInto(p);
+                    if (r < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) continue;
+                    p.done = true;
+                    p.bytes = r;
+                    p.err = r < 0 ? WsaError(errno) : 0;
+                    SignalEventHandle(p.event);
+                }
+            }
+        }
+        for (uint32_t i = 0; i < n; ++i)
+            if (EventIsSet(R32(handles + 4 * i))) {
+                Return(c, i, 5);
+                return;
+            }
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        if (timeout != 0xffffffffu && uint64_t(ms) >= timeout) break;
+        usleep(2000);
+    }
+    Return(c, 0x102, 5);  // WSA_WAIT_TIMEOUT
+}
+F(WSAGetOverlappedResult) {
+    // s, overlapped, &transferred, wait, &flags
+    std::lock_guard<std::mutex> lock(g_pend_mutex);
+    auto it = g_pending.find(Arg(c, 1));
+    if (it == g_pending.end() || !it->second.done) {
+        t_wsa_error = it == g_pending.end() ? 6 : 996;  // WSA_INVALID_HANDLE / WSA_IO_INCOMPLETE
+        Return(c, 0, 5);
+        return;
+    }
+    PendingRecv p = it->second;
+    g_pending.erase(it);
+    if (p.err) {
+        t_wsa_error = p.err;
+        Return(c, 0, 5);
+        return;
+    }
+    if (Arg(c, 2)) W32(Arg(c, 2), uint32_t(p.bytes));
+    if (Arg(c, 4)) W32(Arg(c, 4), 0);
+    Return(c, 1, 5);
+}
+F(WSAStringToAddressA) {
+    // "a.b.c.d[:port]" -> sockaddr_in
+    std::string str = Str(Arg(c, 0));
+    uint16_t port = 0;
+    size_t colon = str.find(':');
+    if (colon != std::string::npos) {
+        port = uint16_t(atoi(str.c_str() + colon + 1));
+        str.resize(colon);
+    }
+    in_addr a;
+    if (Arg(c, 1) != 2 || inet_pton(AF_INET, str.c_str(), &a) != 1 || !Arg(c, 3)) {
+        t_wsa_error = 10022;
+        Return(c, 0xffffffffu, 5);
+        return;
+    }
+    uint32_t sa = Arg(c, 3);
+    for (uint32_t o = 0; o < 16; o += 4) W32(sa + o, 0);
+    W16(sa, 2);
+    W16(sa + 2, __builtin_bswap16(port));
+    W32(sa + 4, a.s_addr);
+    if (Arg(c, 4)) W32(Arg(c, 4), 16);
+    Return(c, 0, 5);
+}
+
 #undef F
 
 #define K(n) {"kernel32.dll", #n, f_##n}
@@ -736,6 +953,8 @@ const ImportDef kWinExt[] = {
     W(WSAStartup), W(WSACleanup), W(WSAGetLastError), W(socket), W(closesocket), W(bind), W(connect), W(listen),
     W(accept), W(send), W(recv), W(sendto), W(recvfrom), W(ioctlsocket), W(setsockopt), W(getsockopt),
     W(getsockname), W(shutdown), W(select), W(__WSAFDIsSet), W(gethostname), W(gethostbyname), W(inet_addr),
+    W(WSACreateEvent), W(WSACloseEvent), W(WSAResetEvent), W(WSASendTo), W(WSARecvFrom),
+    W(WSAWaitForMultipleEvents), W(WSAGetOverlappedResult), W(WSAStringToAddressA),
     W(inet_ntoa), W(htons), W(ntohs), W(htonl), W(ntohl),
     // ws2_32 imports by ordinal
     {"ws2_32.dll", "#1", f_accept},

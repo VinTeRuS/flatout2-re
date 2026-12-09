@@ -72,6 +72,9 @@ std::string WideToUtf8(uint32_t a, int32_t n = -1);  // guest UTF-16 (n units, o
 uint32_t PutWideString(uint32_t buf, uint32_t cap, const std::string& s);  // UTF-8 -> guest buffer of cap units
 void BeginThreadEx(Ctx* c);
 void SignalEventHandle(uint32_t handle);  // SetEvent from host threads
+uint32_t NewManualEvent();
+bool EventIsSet(uint32_t handle);
+void ResetEventHandle(uint32_t handle);
 extern const char* const kGuestExeDir;  // "C:\\Game\\pc"
 // ---- loaded modules ----
 extern LoadedImage g_engine;

@@ -2000,6 +2000,19 @@ ImportRegistrar g_kernel32(kKernel32);
 }  // namespace
 
 // SetEvent for host code (dsound.cpp position notifications): signals an event handle from any host thread.
+// Manual-reset events for the Winsock event API (winext.cpp).
+uint32_t NewManualEvent() { return NewHandle(new Event(true, false)); }
+bool EventIsSet(uint32_t handle) {
+    auto* e = static_cast<Event*>(HandleObject(handle));
+    std::lock_guard<std::mutex> lock(g_kernel_mutex);
+    return e && e->type == KType::Event && e->state;
+}
+void ResetEventHandle(uint32_t handle) {
+    auto* e = static_cast<Event*>(HandleObject(handle));
+    std::lock_guard<std::mutex> lock(g_kernel_mutex);
+    if (e && e->type == KType::Event) e->state = false;
+}
+
 void SignalEventHandle(uint32_t handle) {
     auto* e = static_cast<Event*>(HandleObject(handle));
     std::lock_guard<std::mutex> lock(g_kernel_mutex);

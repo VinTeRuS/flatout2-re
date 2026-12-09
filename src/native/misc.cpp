@@ -1,6 +1,7 @@
 // Smaller imports of the native host: WINMM timers, SHELL32/SHLWAPI paths, COM and network
 // stubs (online features are not ported).
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstdlib>
@@ -98,7 +99,40 @@ F(SetupDiGetDeviceInterfaceDetailA) { Return(c, 0, 6); }
 F(SetupDiGetDeviceRegistryPropertyA) { Return(c, 0, 7); }
 F(SetupDiGetDeviceInterfaceAlias) { Return(c, 0, 4); }
 F(SetupDiDestroyDeviceInfoList) { Return(c, 1, 1); }
-F(GetAdaptersInfo) { Return(c, 232, 2); }  // ERROR_NO_DATA
+// One Ethernet adapter. The game only reads the MAC (a machine id for LAN play), so peers need distinct ones:
+// FO2RE_MAC=aa:bb:cc:dd:ee:ff, else a locally administered address derived from the host name.
+F(GetAdaptersInfo) {
+    if (getenv("FO2RE_TRACE_NET")) Log("net: GetAdaptersInfo called");
+    uint32_t buf = Arg(c, 0), lenp = Arg(c, 1);
+    if (!buf || !lenp || R32(lenp) < 640) {
+        if (lenp) W32(lenp, 640);
+        Return(c, 111, 2);  // ERROR_BUFFER_OVERFLOW
+        return;
+    }
+    uint8_t mac[6] = {0x02, 0, 0, 0, 0, 0};
+    unsigned m[6];
+    const char* env = getenv("FO2RE_MAC");
+    if (env && sscanf(env, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) == 6) {
+        for (int i = 0; i < 6; ++i) mac[i] = uint8_t(m[i]);
+    } else {
+        char host[128] = "";
+        gethostname(host, sizeof(host));
+        uint32_t h = 2166136261u;
+        for (const char* p = host; *p; ++p) h = (h ^ uint8_t(*p)) * 16777619u;
+        for (int i = 0; i < 4; ++i) mac[2 + i] = uint8_t(h >> (8 * i));
+        mac[1] = 0x4f;
+    }
+    for (uint32_t o = 0; o < 640; o += 4) W32(buf + o, 0);
+    strcpy(Ptr<char>(buf + 8), "{00000000-0000-0000-0000-000000000000}");
+    strcpy(Ptr<char>(buf + 0x10c), "Ethernet");
+    W32(buf + 0x190, 6);
+    memcpy(Ptr<void>(buf + 0x194), mac, 6);
+    W32(buf + 0x19c, 1);
+    W32(buf + 0x1a0, 6);  // MIB_IF_TYPE_ETHERNET
+    strcpy(Ptr<char>(buf + 0x1b0), "0.0.0.0");
+    strcpy(Ptr<char>(buf + 0x1c0), "0.0.0.0");
+    Return(c, 0, 2);
+}
 F(GetIpAddrTable) { Return(c, 232, 3); }
 F(GetIfEntry) { Return(c, 232, 1); }
 F(GetPerAdapterInfo) { Return(c, 232, 3); }

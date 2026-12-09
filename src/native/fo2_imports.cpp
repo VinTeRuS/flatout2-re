@@ -19,7 +19,6 @@ void Ret(Ctx* c) { Return(c, V, N); }
 
 constexpr uint32_t kNoDriver = 6;              // MMSYSERR_NODRIVER
 constexpr uint32_t kSockErr = 0xffffffffu;     // SOCKET_ERROR / INVALID_SOCKET
-constexpr uint32_t kFakeWsaEvent = 0x7e570000u;
 
 // ---- d3d9: shader validator ----
 // d3dx9's effect compiler asks d3d9.dll for Direct3DShaderValidatorCreate9 and runs every shader through it; like Wine,
@@ -178,10 +177,6 @@ const ImportDef kFo2[] = {
     {"msacm32.dll", "acmStreamConvert", Ret<3, kNoDriver>}, {"msacm32.dll", "acmFormatSuggest", Ret<5, kNoDriver>},
     {"msacm32.dll", "acmStreamClose", Ret<2, kNoDriver>},
     // ws2_32: events and overlapped calls (the real socket calls are in winext.cpp); LAN play later
-    {"ws2_32.dll", "WSACreateEvent", Ret<0, kFakeWsaEvent>}, {"ws2_32.dll", "WSACloseEvent", Ret<1, 1>},
-    {"ws2_32.dll", "WSAResetEvent", Ret<1, 1>}, {"ws2_32.dll", "WSAWaitForMultipleEvents", Ret<5, 0x102>},  // WSA_WAIT_TIMEOUT
-    {"ws2_32.dll", "WSAGetOverlappedResult", Ret<5, 0>}, {"ws2_32.dll", "WSARecvFrom", Ret<9, kSockErr>},
-    {"ws2_32.dll", "WSASendTo", Ret<9, kSockErr>}, {"ws2_32.dll", "WSAStringToAddressA", Ret<5, kSockErr>},
     {"ws2_32.dll", "WSAAsyncGetHostByName", Ret<5, 0>}, {"ws2_32.dll", "WSACancelAsyncRequest", Ret<1, kSockErr>},
     {"ws2_32.dll", "#103", Ret<5, 0>}, {"ws2_32.dll", "#108", Ret<1, kSockErr>},
     {"d3d9.dll", "Direct3DShaderValidatorCreate9", d_Direct3DShaderValidatorCreate9},
