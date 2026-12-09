@@ -10,6 +10,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.hardware.Sensor;
@@ -35,13 +36,16 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * On-screen controls for a racing game. Everything goes into SDL as real keyboard and mouse input.
+ * On-screen controls for a racing game. Everything goes into SDL as real keyboard input (the game's menus and
+ * driving both use only the keyboard).
  *
- * Modes (button in the top-left corner):
- *  - MENU: a touch is a left mouse click at that point (menus are mouse-driven), plus OK (Enter) and PAUSE (Esc);
- *  - GAME: steer left / right on the left, GAS / BRAKE / NITRO / HANDBRAKE on the right, PAUSE / RESET / BACK / CAM
- *    along the top. With "Steering: tilt" the accelerometer presses the steering keys instead of the left pads.
- * The gear opens the settings panel; from there the layout editor lets the player drag every control.
+ * The layout follows the game by itself: nativeUiActive() reads the game's "UI overlay active" flag (0x8e5df4).
+ *  - Menu (also the in-race pause menu): a D-pad (arrows auto-repeat while held), OK (Enter) and BACK (Esc).
+ *    A swipe on empty screen sends one arrow tap.
+ *  - Race: one steering zone on the left (finger left / right of its centre = steer left / right), GAS / BRAKE /
+ *    NITRO / HANDBRAKE on the right (a thumb sliding between them switches), PAUSE / RESET / CAM / LOOK on top.
+ *    With "Steering: tilt" the accelerometer presses the steering keys instead of the zone.
+ * The gear opens the settings panel; from there the layout editor lets the player drag every button.
  */
 public class TouchControls extends View implements SensorEventListener {
     // Performance counters and the frame limiter of the native host.
@@ -49,72 +53,102 @@ public class TouchControls extends View implements SensorEventListener {
     static native float nativeFrameMs();
     static native int nativeMemoryMiB();
     static native void nativeSetFpsLimit(int fps);
+    // True while the game shows a menu (and before the exe is running).
+    static native boolean nativeUiActive();
 
-    private static final int MOUSE_LEFT = 1;
     private static final int INK = 0xff0b0b0b, EDGE = 0xffffffff, ACCENT = 0xffff8a1f;
+    private static final int UI_POLL_MS = 100, REPEAT_FIRST_MS = 350, REPEAT_MS = 110;
+    private static final float SWIPE_MIN_DP = 48;
+    private static final long SWIPE_MAX_MS = 600;
+    // Steering zone: the left part of the screen below the top strip; a dead band around its centre presses nothing.
+    private static final float ZONE_W = 0.42f, ZONE_TOP = 0.18f, DEAD_BAND = 0.06f;
 
     /*
      * KEY MAP: the one place that decides which keyboard key each on-screen button sends (Android keycode, SDL maps
-     * it to a scancode). FlatOut 2 PC defaults from memory, NOT verified against the game's controls screen.
-     *   STEER L/R  Left / Right arrow      GAS    Up arrow      BRAKE  Down arrow (also reverse)
-     *   HANDBRAKE  Space                   NITRO  Left Ctrl     RESET  R (reset to track)
-     *   BACK       Z (look back)           CAM    C             PAUSE  Esc      OK  Enter
+     * it to a scancode). Verified against the game's controls screen. Game defaults: Up throttle, Down brake /
+     * reverse, Left / Right steer, A / Z gear up / down, Ctrl nitro, Space handbrake, C camera, R reset,
+     * L player list, PageDown look back, Esc pause / back, Enter OK.
      */
     static final int K_LEFT = KeyEvent.KEYCODE_DPAD_LEFT, K_RIGHT = KeyEvent.KEYCODE_DPAD_RIGHT,
-            K_GAS = KeyEvent.KEYCODE_DPAD_UP, K_BRAKE = KeyEvent.KEYCODE_DPAD_DOWN,
+            K_UP = KeyEvent.KEYCODE_DPAD_UP, K_DOWN = KeyEvent.KEYCODE_DPAD_DOWN,
+            K_GAS = K_UP, K_BRAKE = K_DOWN,
             K_HANDBRAKE = KeyEvent.KEYCODE_SPACE, K_NITRO = KeyEvent.KEYCODE_CTRL_LEFT,
             K_RESET = KeyEvent.KEYCODE_R, K_LOOK = KeyEvent.KEYCODE_PAGE_DOWN, K_CAM = KeyEvent.KEYCODE_C,
             K_PAUSE = KeyEvent.KEYCODE_ESCAPE, K_OK = KeyEvent.KEYCODE_ENTER;
 
-    private static final int ALWAYS = 0, GAME_ONLY = 1, MENU_ONLY = 2;
+    private static final int NO_ARROW = 0, A_UP = 1, A_DOWN = 2, A_LEFT = 3, A_RIGHT = 4;
 
     /**
      * A round button sending one key. Its default place is a dp offset from a corner (right/bottom when the flags
      * say so), scaled with the buttons; the layout editor replaces it with a position in fractions of the view.
      */
     private static final class Button {
-        final String label;
-        final int keycode, when;
-        final boolean fromRight, fromBottom, steer;
+        final String id, label;  // id: preference / cache name
+        final int keycode, arrow;
+        final boolean menu;      // belongs to the menu layout (else the race layout)
+        final boolean slide;     // a held pointer moving onto another sliding button switches to it
+        final boolean repeat;    // auto-repeats while held (menu arrows)
+        final boolean fromRight, fromBottom;
         final float dx, dy, sizeDp;
         float customX = -1, customY = -1;
         float size = 1;  // the layout editor's per-button size factor
         float cx, cy, r;
         int pointer = -1;
+        Runnable repeater;
 
-        Button(String label, int keycode, boolean fromRight, float dx, boolean fromBottom, float dy, float sizeDp,
-                int when) {
+        Button(String id, String label, int keycode, int arrow, boolean menu, boolean slide, boolean repeat,
+                boolean fromRight, float dx, boolean fromBottom, float dy, float sizeDp) {
+            this.id = id;
             this.label = label;
             this.keycode = keycode;
-            this.steer = keycode == K_LEFT || keycode == K_RIGHT;
+            this.arrow = arrow;
+            this.menu = menu;
+            this.slide = slide;
+            this.repeat = repeat;
             this.fromRight = fromRight;
             this.dx = dx;
             this.fromBottom = fromBottom;
             this.dy = dy;
             this.sizeDp = sizeDp;
-            this.when = when;
+        }
+
+        float dist2(float x, float y) {
+            float ddx = x - cx, ddy = y - cy;
+            return ddx * ddx + ddy * ddy;
         }
 
         boolean hit(float x, float y) {
-            float dx = x - cx, dy = y - cy;
-            return dx * dx + dy * dy <= r * r * 1.25f;
+            return dist2(x, y) <= r * r * 1.25f;
         }
     }
 
-    // Left thumb: two big steering pads. Right thumb: GAS big in the corner, BRAKE beside it, NITRO and HANDBRAKE
-    // above. Top edge, left of the gear: PAUSE / RESET / BACK / CAM (and OK in menus).
+    private static Button race(String id, String label, int key, boolean slide, boolean fromRight, float dx,
+            boolean fromBottom, float dy, float size) {
+        return new Button(id, label, key, NO_ARROW, false, slide, false, fromRight, dx, fromBottom, dy, size);
+    }
+
+    private static Button menuArrow(String id, int key, int arrow, float dx, float dy) {
+        return new Button(id, "", key, arrow, true, false, true, false, dx, true, dy, 34);
+    }
+
+    // Offsets are in button units (dp * the size setting). Race: GAS big in the corner, BRAKE left of it (a bit
+    // lower), NITRO above GAS, HAND above BRAKE; radii 70 / 56 / 44 leave a gap between neighbours. Top edge, left
+    // of the gear: PAUSE / RESET / CAM / LOOK. Menu: D-pad bottom-left, OK big and BACK bottom-right.
     private final Button[] buttons = {
-        new Button("<", K_LEFT, false, 105, true, 105, 72, GAME_ONLY),
-        new Button(">", K_RIGHT, false, 275, true, 105, 72, GAME_ONLY),
-        new Button("GAS", K_GAS, true, 100, true, 115, 78, GAME_ONLY),
-        new Button("BRAKE", K_BRAKE, true, 240, true, 70, 50, GAME_ONLY),
-        new Button("NITRO", K_NITRO, true, 100, true, 265, 42, GAME_ONLY),
-        new Button("HAND", K_HANDBRAKE, true, 240, true, 170, 42, GAME_ONLY),
-        new Button("PAUSE", K_PAUSE, true, 100, false, 33, 24, ALWAYS),
-        new Button("RESET", K_RESET, true, 160, false, 33, 24, GAME_ONLY),
-        new Button("BACK", K_LOOK, true, 220, false, 33, 24, GAME_ONLY),
-        new Button("CAM", K_CAM, true, 280, false, 33, 24, GAME_ONLY),
-        new Button("OK", K_OK, true, 160, false, 33, 24, MENU_ONLY),
+        race("GAS", "GAS", K_GAS, true, true, 80, true, 80, 70),
+        race("BRAKE", "BRAKE", K_BRAKE, true, true, 205, true, 62, 56),
+        race("NITRO", "NITRO", K_NITRO, true, true, 80, true, 196, 44),
+        race("HAND", "HAND", K_HANDBRAKE, true, true, 205, true, 168, 44),
+        race("PAUSE", "PAUSE", K_PAUSE, false, true, 100, false, 33, 24),
+        race("RESET", "RESET", K_RESET, false, true, 160, false, 33, 24),
+        race("CAM", "CAM", K_CAM, false, true, 220, false, 33, 24),
+        race("LOOK", "LOOK", K_LOOK, false, true, 280, false, 33, 24),
+        menuArrow("M_UP", K_UP, A_UP, 130, 182),
+        menuArrow("M_DOWN", K_DOWN, A_DOWN, 130, 38),
+        menuArrow("M_LEFT", K_LEFT, A_LEFT, 58, 110),
+        menuArrow("M_RIGHT", K_RIGHT, A_RIGHT, 202, 110),
+        new Button("M_OK", "OK", K_OK, NO_ARROW, true, false, false, true, 100, true, 110, 60),
+        new Button("M_BACK", "BACK", K_PAUSE, NO_ARROW, true, false, false, true, 230, true, 80, 44),
     };
 
     // ---- settings ----
@@ -172,17 +206,24 @@ public class TouchControls extends View implements SensorEventListener {
 
     // ---- drawing ----
     private final float density;
+    private final Path arrow = new Path();
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), edge = new Paint(Paint.ANTI_ALIAS_FLAG),
             text = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private boolean gameMode = false;
-    private final RectF modeRect = new RectF(), gearRect = new RectF();
-    private int modePointer = -1, gearPointer = -1;
-
-    // menu pointer
-    private int lookPointer = -1;
-    private float lookX, lookY, lastMouseX, lastMouseY;
-    private int mouseState = 0;
+    private boolean uiActive = true;  // the game shows a menu (polled from the host)
+    private final RectF gearRect = new RectF(), steerZone = new RectF();
+    private int gearPointer = -1;
     private final Map<Integer, Button> pointerButton = new HashMap<>();
+
+    // steering zone: the one pointer steering, and the key it holds (K_LEFT, K_RIGHT or 0)
+    private int steerPointer = -1, steerKey = 0;
+    // menu swipe: the pointer, where and when it went down
+    private int swipePointer = -1;
+    private float swipeX, swipeY;
+    private long swipeTime;
+
+    // layout editor: which of the two layouts is shown
+    private boolean editMenu = false;
+    private final RectF setRect = new RectF();
 
     // tilt steering: the keys the accelerometer currently holds
     private boolean tiltLeft, tiltRight;
@@ -195,20 +236,49 @@ public class TouchControls extends View implements SensorEventListener {
             Setting s = settings[i];
             s.index = Math.max(0, Math.min(s.values.length - 1, prefs.getInt(s.key, DEFAULTS[i])));
         }
+        for (Button b : buttons) {
+            if (!b.repeat) continue;
+            // Auto-repeat: a key up + down pair, like a keyboard's typematic repeat.
+            b.repeater = new Runnable() {
+                @Override
+                public void run() {
+                    if (b.pointer < 0) return;
+                    key(b.keycode, false);
+                    key(b.keycode, true);
+                    postDelayed(this, REPEAT_MS);
+                }
+            };
+        }
         loadLayout();
         applyUiSettings();
         text.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         text.setTextAlign(Paint.Align.CENTER);
         edge.setStyle(Paint.Style.STROKE);
         setHapticFeedbackEnabled(true);
-        // Refresh the performance overlay twice a second.
+        // Follow the game's menu flag, and refresh the performance overlay twice a second.
         postDelayed(new Runnable() {
+            int ticks;
+
             @Override
             public void run() {
-                if (showFps) invalidate();
-                postDelayed(this, 500);
+                pollUiMode();
+                if (showFps && ++ticks % 5 == 0) invalidate();
+                postDelayed(this, UI_POLL_MS);
             }
-        }, 500);
+        }, UI_POLL_MS);
+    }
+
+    private void pollUiMode() {
+        boolean ui;
+        try {
+            ui = nativeUiActive();
+        } catch (UnsatisfiedLinkError e) {
+            ui = true;
+        }
+        if (ui == uiActive || editing) return;
+        releaseAll();  // keys held in one layout must not stay down in the other
+        uiActive = ui;
+        invalidate();
     }
 
     // ---- tilt steering ----
@@ -231,7 +301,7 @@ public class TouchControls extends View implements SensorEventListener {
 
     @Override
     public void onSensorChanged(SensorEvent ev) {
-        if (!gameMode || editing || panelOpen) {
+        if (uiActive || editing || panelOpen) {
             setTilt(false, false);
             return;
         }
@@ -283,9 +353,9 @@ public class TouchControls extends View implements SensorEventListener {
 
     private void loadLayout() {
         for (Button b : buttons) {
-            b.customX = prefs.getFloat("fo2pos" + b.label + "x", -1);
-            b.customY = prefs.getFloat("fo2pos" + b.label + "y", -1);
-            b.size = prefs.getFloat("fo2size" + b.label, 1);
+            b.customX = prefs.getFloat("ui2pos" + b.id + "x", -1);
+            b.customY = prefs.getFloat("ui2pos" + b.id + "y", -1);
+            b.size = prefs.getFloat("ui2size" + b.id, 1);
         }
     }
 
@@ -293,8 +363,8 @@ public class TouchControls extends View implements SensorEventListener {
         int w = Math.max(1, getWidth()), h = Math.max(1, getHeight());
         SharedPreferences.Editor ed = prefs.edit();
         for (Button b : buttons) {
-            ed.putFloat("fo2size" + b.label, b.size);
-            if (b.customX >= 0) ed.putFloat("fo2pos" + b.label + "x", b.cx / w).putFloat("fo2pos" + b.label + "y", b.cy / h);
+            ed.putFloat("ui2size" + b.id, b.size);
+            if (b.customX >= 0) ed.putFloat("ui2pos" + b.id + "x", b.cx / w).putFloat("ui2pos" + b.id + "y", b.cy / h);
         }
         ed.apply();
     }
@@ -304,7 +374,7 @@ public class TouchControls extends View implements SensorEventListener {
         for (Button b : buttons) {
             b.customX = b.customY = -1;
             b.size = 1;
-            ed.remove("fo2pos" + b.label + "x").remove("fo2pos" + b.label + "y").remove("fo2size" + b.label);
+            ed.remove("ui2pos" + b.id + "x").remove("ui2pos" + b.id + "y").remove("ui2size" + b.id);
         }
         selected = null;
         ed.apply();
@@ -315,8 +385,6 @@ public class TouchControls extends View implements SensorEventListener {
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         layoutButtons(w, h);
-        lastMouseX = w / 2f;
-        lastMouseY = h / 2f;
     }
 
     private void layoutButtons(int w, int h) {
@@ -331,7 +399,7 @@ public class TouchControls extends View implements SensorEventListener {
                 b.cy = b.fromBottom ? h - b.dy * u : b.dy * u;
             }
         }
-        modeRect.set(14 * density, 14 * density, 110 * density, 52 * density);
+        steerZone.set(0, h * ZONE_TOP, w * ZONE_W, h);
         gearRect.set(w - 58 * density, 12 * density, w - 14 * density, 56 * density);
         float pw = Math.min(w * 0.92f, 760 * density), ph = Math.min(h * 0.94f, 400 * density);
         panel.set((w - pw) / 2, (h - ph) / 2, (w + pw) / 2, (h + ph) / 2);
@@ -343,20 +411,6 @@ public class TouchControls extends View implements SensorEventListener {
         else SDLActivity.onNativeKeyUp(keycode);
     }
 
-    private void mouseButton(int bit, boolean down, float x, float y) {
-        if (down) mouseState |= bit;
-        else mouseState &= ~bit;
-        lastMouseX = x;
-        lastMouseY = y;
-        SDLActivity.onNativeMouse(mouseState, down ? MotionEvent.ACTION_DOWN : MotionEvent.ACTION_UP, x, y, false);
-    }
-
-    private void mouseMoveTo(float x, float y) {
-        lastMouseX = x;
-        lastMouseY = y;
-        SDLActivity.onNativeMouse(mouseState, MotionEvent.ACTION_MOVE, x, y, false);
-    }
-
     private void buzz() {
         if (vibrate) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
     }
@@ -366,31 +420,63 @@ public class TouchControls extends View implements SensorEventListener {
         pointerButton.put(pointer, b);
         buzz();
         key(b.keycode, true);
+        if (b.repeat) postDelayed(b.repeater, REPEAT_FIRST_MS);
     }
 
     private void release(Button b) {
         pointerButton.remove(b.pointer);
         b.pointer = -1;
+        if (b.repeat) removeCallbacks(b.repeater);
         key(b.keycode, false);
+    }
+
+    /** One tap of a key (menu swipes): the key goes up a moment later so the game sees it held for a frame. */
+    private void tapKey(int keycode) {
+        key(keycode, true);
+        postDelayed(() -> key(keycode, false), 60);
+    }
+
+    /** Holds the steering key for dir (-1 left, 1 right, 0 none), releasing the previous one first. */
+    private void setSteer(int dir) {
+        int k = dir < 0 ? K_LEFT : dir > 0 ? K_RIGHT : 0;
+        if (k == steerKey) return;
+        if (steerKey != 0) key(steerKey, false);
+        steerKey = k;
+        if (k != 0) key(k, true);
+    }
+
+    /** Steer by which side of the zone's centre line x is on; the dead band around it presses nothing. */
+    private void steerAt(float x) {
+        float c = steerZone.centerX(), dead = steerZone.width() * DEAD_BAND;
+        setSteer(x < c - dead ? -1 : x > c + dead ? 1 : 0);
     }
 
     private void releaseAll() {
         for (Button b : buttons) if (b.pointer >= 0) release(b);
         setTilt(false, false);
-        if (lookPointer >= 0 && !gameMode) mouseButton(MOUSE_LEFT, false, lookX, lookY);
-        lookPointer = -1;
+        setSteer(0);
+        steerPointer = swipePointer = -1;
     }
 
     private boolean visible(Button b) {
-        if (b.steer && tilt) return false;
-        return b.when == ALWAYS || (b.when == GAME_ONLY) == gameMode;
+        return b.menu == uiActive;
+    }
+
+    /** The visible free button nearest to the point (the D-pad's hit areas overlap a little). */
+    private Button findButton(float x, float y, boolean slideOnly) {
+        Button best = null;
+        for (Button b : buttons) {
+            if (!visible(b) || b.pointer >= 0 || (slideOnly && !b.slide) || !b.hit(x, y)) continue;
+            if (best == null || b.dist2(x, y) < best.dist2(x, y)) best = b;
+        }
+        return best;
     }
 
     // ---- layout editor ----
     private void startEditing() {
         releaseAll();
         panelOpen = false;
-        gameMode = true;  // the editor shows the driving buttons
+        editMenu = uiActive;  // start with the layout the player is looking at
         editing = true;
     }
 
@@ -407,6 +493,12 @@ public class TouchControls extends View implements SensorEventListener {
                 }
                 if (resetRect.contains(x, y)) {
                     resetLayout();
+                    buzz();
+                    break;
+                }
+                if (setRect.contains(x, y)) {
+                    editMenu = !editMenu;
+                    selected = null;
                     buzz();
                     break;
                 }
@@ -453,9 +545,9 @@ public class TouchControls extends View implements SensorEventListener {
         }
     }
 
-    /** The editor shows every driving button (and PAUSE), whatever the steering mode. */
+    /** The editor shows one layout at a time, whatever the game is doing. */
     private boolean visibleInEditor(Button b) {
-        return b.when != MENU_ONLY;
+        return b.menu == editMenu;
     }
 
     // ---- touch ----
@@ -482,34 +574,35 @@ public class TouchControls extends View implements SensorEventListener {
                     gearPointer = id;
                     break;
                 }
-                if (modeRect.contains(x, y)) {
-                    modePointer = id;
-                    break;
-                }
-                Button hit = null;
-                for (Button b : buttons) {
-                    if (visible(b) && b.pointer < 0 && b.hit(x, y)) {
-                        hit = b;
-                        break;
-                    }
-                }
+                Button hit = findButton(x, y, false);
                 if (hit != null) {
                     press(hit, id);
-                } else if (!gameMode && lookPointer < 0) {  // menu: a tap is a mouse click
-                    lookPointer = id;
-                    lookX = x;
-                    lookY = y;
-                    mouseMoveTo(x, y);
-                    mouseButton(MOUSE_LEFT, true, x, y);
+                } else if (uiActive) {
+                    if (swipePointer < 0) {  // maybe a swipe: decided when the finger lifts
+                        swipePointer = id;
+                        swipeX = x;
+                        swipeY = y;
+                        swipeTime = e.getEventTime();
+                    }
+                } else if (!tilt && steerPointer < 0 && steerZone.contains(x, y)) {
+                    steerPointer = id;
+                    steerAt(x);
                 }
                 break;
             }
             case MotionEvent.ACTION_MOVE:
                 for (int i = 0; i < e.getPointerCount(); i++) {
-                    if (e.getPointerId(i) == lookPointer) {
-                        lookX = e.getX(i);
-                        lookY = e.getY(i);
-                        mouseMoveTo(lookX, lookY);
+                    int pid = e.getPointerId(i);
+                    Button held = pointerButton.get(pid);
+                    if (held != null && held.slide) {
+                        // Thumbs drift: move onto another cluster button to switch, off all of them to keep the last.
+                        Button next = findButton(e.getX(i), e.getY(i), true);
+                        if (next != null && next != held) {
+                            release(held);
+                            press(next, pid);
+                        }
+                    } else if (pid == steerPointer) {
+                        steerAt(e.getX(i));  // keeps steering even when the finger leaves the zone
                     }
                 }
                 break;
@@ -522,23 +615,24 @@ public class TouchControls extends View implements SensorEventListener {
                         panelOpen = true;
                         buzz();
                     }
-                } else if (id == modePointer) {
-                    modePointer = -1;
-                    if (modeRect.contains(x, y)) {
-                        releaseAll();
-                        gameMode = !gameMode;
-                        buzz();
-                    }
                 } else if (pointerButton.containsKey(id)) {
                     release(pointerButton.get(id));
-                } else if (id == lookPointer) {
-                    lookPointer = -1;
-                    mouseButton(MOUSE_LEFT, false, x, y);
+                } else if (id == steerPointer) {
+                    steerPointer = -1;
+                    setSteer(0);
+                } else if (id == swipePointer) {
+                    swipePointer = -1;
+                    float mx = x - swipeX, my = y - swipeY, min = SWIPE_MIN_DP * density;
+                    if (uiActive && e.getEventTime() - swipeTime <= SWIPE_MAX_MS && mx * mx + my * my > min * min) {
+                        if (Math.abs(mx) > Math.abs(my)) tapKey(mx < 0 ? K_LEFT : K_RIGHT);
+                        else tapKey(my < 0 ? K_UP : K_DOWN);
+                        buzz();
+                    }
                 }
                 break;
             case MotionEvent.ACTION_CANCEL:
                 releaseAll();
-                modePointer = gearPointer = -1;
+                gearPointer = -1;
                 break;
             default:
                 break;
@@ -625,7 +719,7 @@ public class TouchControls extends View implements SensorEventListener {
 
     private void drawButton(Canvas c, Button b) {
         final boolean down = b.pointer >= 0;
-        Bitmap bmp = cached(b.label + (down ? ":1:" : ":0:") + b.r, b.r + 4 * density,
+        Bitmap bmp = cached(b.id + (down ? ":1:" : ":0:") + b.r, b.r + 4 * density,
                 (cc, x, y) -> paintButton(cc, b, x, y, down));
         blit.setAlpha(Math.round(255 * opacity));
         c.drawBitmap(bmp, b.cx - bmp.getWidth() / 2f, b.cy - bmp.getHeight() / 2f, blit);
@@ -639,9 +733,62 @@ public class TouchControls extends View implements SensorEventListener {
         edge.setStrokeWidth(2 * density);
         edge.setColor(down ? 0xffffffff : 0xc0ffffff);
         c.drawCircle(bx, by, b.r - density, edge);
+        if (b.arrow != NO_ARROW) {
+            fill.setColor(0xffffffff);
+            drawArrow(c, bx, by, b.r * 0.42f, b.arrow);
+            return;
+        }
         text.setTextSize(Math.min(18 * density, b.r * (b.label.length() > 4 ? 0.32f : 0.42f)));
         text.setColor(0xffffffff);
         c.drawText(b.label, bx, by + text.getTextSize() * 0.36f, text);
+    }
+
+    /** A filled triangle (drawn, not a font glyph, so it looks the same on every device). */
+    private void drawArrow(Canvas c, float x, float y, float s, int dir) {
+        arrow.rewind();
+        switch (dir) {
+            case A_UP:
+                arrow.moveTo(x, y - s);
+                arrow.lineTo(x - s, y + s * 0.7f);
+                arrow.lineTo(x + s, y + s * 0.7f);
+                break;
+            case A_DOWN:
+                arrow.moveTo(x, y + s);
+                arrow.lineTo(x - s, y - s * 0.7f);
+                arrow.lineTo(x + s, y - s * 0.7f);
+                break;
+            case A_LEFT:
+                arrow.moveTo(x - s, y);
+                arrow.lineTo(x + s * 0.7f, y - s);
+                arrow.lineTo(x + s * 0.7f, y + s);
+                break;
+            default:
+                arrow.moveTo(x + s, y);
+                arrow.lineTo(x - s * 0.7f, y - s);
+                arrow.lineTo(x - s * 0.7f, y + s);
+                break;
+        }
+        arrow.close();
+        c.drawPath(arrow, fill);
+    }
+
+    /** The steering zone as two big translucent pads with the dead band between them; the held side lights up. */
+    private void drawSteerPads(Canvas c) {
+        float mid = steerZone.centerX(), dead = steerZone.width() * DEAD_BAND, pad = 6 * density;
+        float top = steerZone.top + pad, bottom = steerZone.bottom - pad;
+        for (int side = -1; side <= 1; side += 2) {
+            boolean left = side < 0, down = steerKey == (left ? K_LEFT : K_RIGHT);
+            RectF r = left ? new RectF(steerZone.left + pad, top, mid - dead, bottom)
+                    : new RectF(mid + dead, top, steerZone.right - pad, bottom);
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(alpha(down ? 0xd0ff8a1f : 0x70202020, 0.8f));
+            c.drawRoundRect(r, 28 * density, 28 * density, fill);
+            edge.setStrokeWidth(2 * density);
+            edge.setColor(alpha(0xc0ffffff, 0.8f));
+            c.drawRoundRect(r, 28 * density, 28 * density, edge);
+            fill.setColor(alpha(0xffffffff, 0.9f));
+            drawArrow(c, r.centerX(), r.centerY(), Math.min(r.width(), r.height()) * 0.18f, left ? A_LEFT : A_RIGHT);
+        }
     }
 
     private void drawPill(Canvas c, RectF r, String label, boolean active) {
@@ -760,6 +907,7 @@ public class TouchControls extends View implements SensorEventListener {
 
     private void drawEditor(Canvas c) {
         c.drawColor(0x66000000);
+        if (!editMenu && !tilt) drawSteerPads(c);  // for context; the zone itself is fixed
         for (Button b : buttons) {
             if (visibleInEditor(b)) drawButton(c, b);
         }
@@ -769,6 +917,8 @@ public class TouchControls extends View implements SensorEventListener {
         c.drawText("Drag the buttons, tap one to resize it", cx, top + 70 * density, text);
         resetRect.set(cx - 162 * density, top, cx - 12 * density, top + 38 * density);
         doneRect.set(cx + 12 * density, top, cx + 162 * density, top + 38 * density);
+        setRect.set(cx - 332 * density, top, cx - 182 * density, top + 38 * density);
+        drawPill(c, setRect, editMenu ? "MENU" : "RACE", false);
         drawPill(c, resetRect, "RESET", false);
         drawPill(c, doneRect, "DONE", true);
         if (selected != null) {
@@ -782,7 +932,7 @@ public class TouchControls extends View implements SensorEventListener {
             drawPill(c, biggerRect, "+", false);
             text.setTextSize(15 * density);
             text.setColor(0xffffffff);
-            c.drawText(selected.label + "  " + Math.round(selected.size * 100) + "%", cx, y + 25 * density, text);
+            c.drawText((selected.label.isEmpty() ? selected.id : selected.label) + "  " + Math.round(selected.size * 100) + "%", cx, y + 25 * density, text);
         } else {
             smallerRect.setEmpty();
             biggerRect.setEmpty();
@@ -808,9 +958,9 @@ public class TouchControls extends View implements SensorEventListener {
             drawEditor(canvas);
             return;
         }
-        drawPill(canvas, modeRect, gameMode ? "GAME" : "MENU", gameMode);
         drawGear(canvas);
         if (showFps) drawPerf(canvas);
+        if (!uiActive && !tilt) drawSteerPads(canvas);
         for (Button b : buttons) {
             if (visible(b)) drawButton(canvas, b);
         }
