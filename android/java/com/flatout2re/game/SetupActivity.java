@@ -75,7 +75,10 @@ public class SetupActivity extends Activity {
     /**
      * Files the game needs from the GOG install folder: the .bfs archives and the filesystem and patch folders.
      */
-    private static final String[] REQUIRED = {"fo2a.bfs", "fo2b.bfs", "fo2c.bfs", "patch1.bfs", "filesystem", "patch"};
+    // extra/d3dx9_30.dll: Microsoft's D3DX (DirectX 9.0c, Oct 2006) from the PC's C:\Windows\SysWOW64 (or System32 on
+    // 32-bit Windows); the GOG install puts it there, the game folder does not have it.
+    private static final String D3DX = "extra/d3dx9_30.dll";
+    private static final String[] REQUIRED = {"fo2a.bfs", "fo2b.bfs", "fo2c.bfs", "patch1.bfs", "filesystem", "patch", D3DX};
 
     /** `rel` under `dir`, each path component matched ignoring case (as the game does on Windows); null if absent. */
     private static File find(File dir, String rel) {
@@ -100,6 +103,12 @@ public class SetupActivity extends Activity {
     /** The required files missing from `dir`. */
     private static java.util.List<String> missing(File dir) {
         java.util.List<String> out = new java.util.ArrayList<>();
+        // the host opens it by its exact lower-case name: fix "Extra/D3DX9_30.DLL" and the like
+        File d3dx = find(dir, D3DX), want = new File(new File(dir, "extra"), "d3dx9_30.dll");
+        if (d3dx != null && !d3dx.equals(want)) {
+            want.getParentFile().mkdirs();
+            d3dx.renameTo(want);
+        }
         for (String r : REQUIRED) if (find(dir, r) == null) out.add(r);
         return out;
     }
@@ -240,7 +249,9 @@ public class SetupActivity extends Activity {
             col.addView(p);
         }
         col.addView(text("Copy the whole installed FlatOut 2 folder from the PC (GOG; the one with fo2a.bfs, fo2b.bfs, "
-                + "fo2c.bfs, patch1.bfs and the filesystem and patch folders) to one of these places:", 15, false));
+                + "fo2c.bfs, patch1.bfs and the filesystem and patch folders) to one of these places. Also make a "
+                + "folder named extra in it and copy d3dx9_30.dll there from the PC's C:\\Windows\\SysWOW64 (on 32-bit "
+                + "Windows: System32; it comes with DirectX 9.0c):", 15, false));
         col.addView(text("1. " + (app != null ? app.getAbsolutePath() : "Android/data/" + getPackageName()
                 + "/files/game") + "\n   The folder exists now. On Android 11+ most file managers cannot open "
                 + "Android/data; copy from a PC over USB, or use option 2.", 14, false));

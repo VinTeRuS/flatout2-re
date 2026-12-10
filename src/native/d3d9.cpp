@@ -40,6 +40,8 @@ SDL_Window* g_sdl_window = nullptr;
 uint32_t HostWindow();
 void ClientSize(int* w, int* h);     // user32.cpp
 bool PresentRect(int* x, int* y, int* w, int* h);  // user32.cpp
+// fps_limit as the settings panel changes it (-1: not set yet, read from fo2re.ini on the first frame)
+static std::atomic<int> g_fps_limit{-1};
 void SetClientSize(int w, int h);
 
 namespace {
@@ -1014,8 +1016,6 @@ extern "C" JNIEXPORT jint JNICALL Java_com_flatout2re_game_TouchControls_nativeM
     }
     return jint(resident * (sysconf(_SC_PAGESIZE) / 1024) / 1024);
 }
-// fps_limit as the settings panel changes it (-1: not set yet, read from fo2re.ini on the first frame)
-static std::atomic<int> g_fps_limit{-1};
 extern "C" JNIEXPORT void JNICALL Java_com_flatout2re_game_TouchControls_nativeSetFpsLimit(JNIEnv*, jclass, jint fps) {
     g_fps_limit.store(fps < 0 ? 0 : fps, std::memory_order_relaxed);
 }

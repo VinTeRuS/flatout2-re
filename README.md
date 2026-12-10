@@ -6,6 +6,32 @@ imports and sends Direct3D 9 calls to DXVK (Vulkan). No game files are in this r
 
 Updates and releases: Telegram channel @vinterusports.
 
+## Requirements
+
+- arm64 phone with Android 8 or newer and Vulkan
+- 4 GB RAM or more
+- Tested on Pixel 6 (Mali-G78): about 60 fps at 720p. On Adreno (Snapdragon) the bundled Turnip driver is used.
+
+## Install
+
+1. Install `flatout2.apk` from Releases.
+2. Copy the whole installed FlatOut 2 folder from your PC (GOG: the one with `fo2a.bfs`, `fo2b.bfs`, `fo2c.bfs`,
+   `patch1.bfs` and the `filesystem` and `patch` folders) to the phone, as `FlatOut 2/` in the phone's storage
+   (or `Android/data/com.flatout2re.game/files/game/`).
+3. In that folder make a folder named `extra` and copy `d3dx9_30.dll` into it from the PC's `C:\Windows\SysWOW64`
+   (`System32` on 32-bit Windows; DirectX 9.0c, installed with the game).
+4. Start the app and tap **Check again**.
+
+The gear button opens the settings: resolution, textures, FPS limit, battery saver, screen (16:9 or stretched),
+GPU driver, steering (buttons or tilt), button opacity and size, vibration, language. **Layout** lets you move and
+resize every button.
+
+## Online
+
+Multiplayer → **ONLINE** creates a room or joins one by its 8-character code (or a `flatout2re://join/CODE` link);
+the game's own LAN mode then runs over an encrypted virtual network, no Steam or account needed. The host approves
+every player and can kick them. Details: `src/native/vlan/SECURITY.md`.
+
 ## Layout
 
 - `src/native/` - the host: loader, memory, kernel32/user32/msvcrt/advapi32 shims, Direct3D 9 bridge, DirectSound,
@@ -35,3 +61,8 @@ or `FO2RE_EXTRA_DIR` changes it). On Android: `make -C src/native PLATFORM=andro
 Settings come from `fo2re.ini` in the working directory, or `FO2RE_<KEY>` environment variables. `tools/run-headless.sh`
 runs the game under Xvfb; `tools/missing_imports.py` lists imports of a PE (`MISS_PE=...`) that the host does not
 provide yet.
+
+## Legal
+
+This project contains no code or data from FlatOut 2 or from Microsoft; you need your own copy of the game.
+FlatOut is a trademark of its owners; this port is not affiliated with or endorsed by them.
