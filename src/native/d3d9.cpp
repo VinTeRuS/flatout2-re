@@ -670,7 +670,7 @@ void AdaptDesc(const TexAdapt& a, UINT level, D3DSURFACE_DESC* d) {
 
 // ---- display modes ----
 // With override_modes (default on Android) the engine sees modes of the render resolution instead of the screen's:
-// the render size (render_height) first, then 540p/720p/900p/1080p at the screen's aspect ratio. Its default
+// only the render size (render_height) at the screen's aspect ratio. Its default
 // fullscreen choice, the back buffer and the window client area then agree, and touch coordinates map 1:1.
 bool OverrideModes() {
 #ifdef __ANDROID__
@@ -686,11 +686,9 @@ std::vector<D3DDISPLAYMODE> Modes() {
     if (modes.empty()) {
         int cw, ch;
         ClientSize(&cw, &ch);
+        // Only the render size: a saved device.cfg with another mode (the first run picked the smallest, 960x540)
+        // made "Resolution: 1080p" in the settings panel change nothing.
         modes.push_back({UINT(cw), UINT(ch), 60, D3DFMT_X8R8G8B8});
-        for (UINT h : {540u, 720u, 900u, 1080u}) {
-            UINT w = (UINT(uint64_t(h) * UINT(cw) / UINT(ch)) + 4) & ~7u;
-            if (h != UINT(ch)) modes.push_back({w, h, 60, D3DFMT_X8R8G8B8});
-        }
     }
     return modes;
 }

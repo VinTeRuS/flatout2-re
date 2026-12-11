@@ -203,16 +203,20 @@ public class TouchControls extends View implements SensorEventListener {
         new Setting(RoomLink.tr("Vibration", "Вибрация"), "ui_vibrate", new String[] {RoomLink.tr("Off", "Выкл"), RoomLink.tr("On", "Вкл")}, new int[] {0, 1}, false),
         new Setting(RoomLink.tr("Show FPS", "Показывать FPS"), "ui_fps", new String[] {RoomLink.tr("Off", "Выкл"), RoomLink.tr("On", "Вкл")}, new int[] {0, 1}, false),
         new Setting(RoomLink.tr("Language", "Язык"), "ui_lang", new String[] {"Русский", "English"}, new int[] {0, 1}, false),
+        // DXVK: auto (2.x, or 1.10 / 1.9 where the driver needs it), the Vulkan 1.1 build, or 2.x always
+        new Setting(RoomLink.tr("Renderer", "Рендер"), "dxvk_version", new String[] {RoomLink.tr("Auto", "Авто"),
+                RoomLink.tr("For older GPUs", "Для старых GPU"), RoomLink.tr("Standard", "Стандартный")},
+                new int[] {0, 19, 2}, true),
     };
     // The panel's tabs (as in the other ports) and the settings (indices above) each shows, in order.
     private static final String[][] TAB_NAMES = {{"Graphics", "Графика"}, {"Controls", "Управление"},
             {"Interface", "Интерфейс"}, {"System", "Система"}};
-    private static final int[][] TABS = {{0, 1, 4, 2, 3}, {6, 9}, {11, 10, 7, 8}, {5}};
+    private static final int[][] TABS = {{0, 1, 4, 2, 3}, {6, 9}, {11, 10, 7, 8}, {12, 5}};
     private int panelTab = 0;
     private final RectF[] tabRects = new RectF[TABS.length];
     private static final int S_FILL = 4, S_TILT = 6, S_OPACITY = 7, S_SCALE = 8, S_VIBRATE = 9, S_FPS = 10, S_LANG = 11;
     // -1: from the phone's language (ui_lang)
-    private static final int[] DEFAULTS = {1, 2, 0, 0, 0, 1, 0, 3, 1, 1, 0, -1};
+    private static final int[] DEFAULTS = {1, 2, 0, 0, 0, 1, 0, 3, 1, 1, 0, -1, 0};
     private boolean panelOpen = false, restartNeeded = false;
     private final RectF logsRect = new RectF();  // "Send logs" in the settings panel header
     private final RectF panel = new RectF(), restartRect = new RectF(), closeRect = new RectF(),

@@ -20,7 +20,7 @@ start)
     rm -f $P.out $P.cmd
     env DXVK_CONFIG="d3d9.presentInterval = 0" FO2RE_CREDIT="FlatOut 2 Android port by VinTeRuS" FO2RE_AUDIO=${AUDIO:-0} FO2RE_WINDOWED=1 FO2RE_IGNORE_FOCUS=1 \
         FO2RE_TIME_SCALE=${SCALE:-4} FO2RE_DBG=$P SDL_VIDEODRIVER=x11 MESA_VK_WSI_DEBUG=sw SDL_AUDIODRIVER=dummy "$@" \
-        nohup nice -n 5 ${PIN:+taskset -c $PIN} xvfb-run -a -s "-screen 0 1280x720x24" "$ROOT/build/native/fo2-native" $GAME > run.out 2>&1 &
+        nohup nice -n 5 ${PIN:+taskset -c $PIN} xvfb-run -a -s "-screen 0 ${XRES:-1280x720}x24" "$ROOT/build/native/fo2-native" $GAME > run.out 2>&1 &
     echo $! > $D/pid
     for i in $(seq 1 240); do [ -p $P.cmd ] && break; sleep 0.5; done
     "$SELF" ping

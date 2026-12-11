@@ -47,9 +47,23 @@ uint32_t SystemDriverApi(std::string& device) {
     auto gipa = lib ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vkGetInstanceProcAddr")) : nullptr;
     if (!gipa) return 0;
     std::string report;
-    uint32_t api = 0;
-    device = ProbeDevice(gipa, "system driver", report, &api);
-    Log("%s", report.c_str());
+    uint32_t api = 0, version = 0, vendor = 0;
+    VkDriverId id{};
+    device = ProbeDevice(gipa, "system driver", report, &api, &id, &version, &vendor);
+    // ARM's driver r38 and older (Mali-G57/G68/G715 with driver 09801000: #10 #36 #7 #15) draws DXVK 2.x's 3D and
+    // textures as garbage with no error, while r49+ is fine. GameActivity's auto mode reads this file at the next
+    // start and loads DXVK 1.10 (1.9.2 if that crashed) there (gear menu → System → DXVK = 2 overrides it).
+    const bool old_arm = vendor == 0x13b5 && !device.empty() && VK_API_VERSION_MAJOR(version) <= 38 &&
+                         id != VK_DRIVER_ID_MESA_PANVK;
+    if (old_arm && access("dxvk19_failed", F_OK) != 0) {  // DXVK 1.9.2 crashed here before: auto stays on 2.x
+        if (FILE* f = fopen("dxvk19_auto", "w")) {
+            fprintf(f, "%s driver %08x\n", device.c_str(), version);
+            fclose(f);
+        }
+    } else {
+        unlink("dxvk19_auto");
+    }
+    Log("vulkan: %s", report.c_str());
     return device.empty() ? 0 : api;
 }
 
@@ -92,18 +106,37 @@ void LogSystemExtensions() {
     if (destroy) destroy(instance, nullptr);
 }
 
+// GameActivity loads DXVK 1.10.3 (FO2RE_DXVK110=1) or 1.9.2 (FO2RE_DXVK19=1) instead of 2.x where the system
+// driver has only Vulkan 1.1/1.2; 1.10 is tried first.
+bool Dxvk110() { return getenv("FO2RE_DXVK110") != nullptr; }
+bool Dxvk19() { return getenv("FO2RE_DXVK19") != nullptr; }
+bool DxvkLegacy() { return Dxvk110() || Dxvk19(); }
+// A DXVK 1.x run that has not reached frame 300 yet: a 1.10 crash before that makes GameActivity use 1.9 from then on
+// (dxvk110_failed); a 1.9 crash turns the automatic choice off for good (dxvk19_failed), so an old Mali that cannot
+// run either is not locked out of the game, which only shows DXVK 2's menu.
+bool g_dxvk110_pending = false;
+bool g_dxvk19_pending = false;
+
 void LogSystemDevice() {
     std::string device;
     uint32_t api = SystemDriverApi(device);
-    if (!device.empty() && api < VK_API_VERSION_1_3) {
+    // main.cpp: less host memory for DXVK on Qualcomm's own driver, whatever route led to it
+    if (access("/dev/kgsl-3d0", F_OK) == 0) setenv("FO2RE_QCOM_SYSTEM", "1", 1);
+    if (DxvkLegacy()) {
+        Log("vulkan: DXVK %s (Vulkan 1.1 build)", Dxvk110() ? "1.10.3" : "1.9.2");
+        (Dxvk110() ? g_dxvk110_pending : g_dxvk19_pending) = true;
+    }
+    if (!device.empty() && api < (DxvkLegacy() ? VK_API_VERSION_1_1 : VK_API_VERSION_1_3)) {
         LogSystemExtensions();
         const bool adreno = access("/dev/kgsl-3d0", F_OK) == 0;
+        const bool custom = getenv("FO2RE_CUSTOM_DRIVER") != nullptr;
         char msg[512];
         snprintf(msg, sizeof(msg),
-                 "The GPU driver of this phone (%s) supports Vulkan %u.%u, and the game needs Vulkan 1.3. %s",
-                 device.c_str(), VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api),
-                 adreno ? "The bundled Turnip driver did not work on this GPU either."
-                        : "A system update may bring a newer driver.");
+                 "The GPU driver of this phone (%s) supports Vulkan %u.%u, and the game needs Vulkan %s. %s",
+                 device.c_str(), VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api), DxvkLegacy() ? "1.1" : "1.3",
+                 custom   ? "The custom GPU driver did not work either (remove it in the launcher's GPU driver screen)."
+                 : adreno ? "The bundled Turnip driver did not work on this GPU either."
+                          : "A system update may bring a newer driver, or load a custom one (PanVK) in the launcher.");
         StartupFailure(msg);
     }
 }
@@ -112,7 +145,7 @@ void LogSystemDevice() {
 // checks that the device really is Turnip: if Turnip itself fails to load, the adrenotools hook quietly falls back
 // to the system driver, and a second copy of that driver in the process must not be used.
 // Why the test failed: an app may read its own logcat, so the test process's lines (bionic's abort message,
-// Mesa's and adrenotools' logs) go to proto-native.log, where the reports come from.
+// Mesa's and adrenotools' logs) go to fo2-native.log, where the reports come from.
 void LogChildLogcat(pid_t pid) {
     char cmd[96];
     snprintf(cmd, sizeof(cmd), "logcat -d -b main,crash -v tag --pid=%d 2>/dev/null", int(pid));
@@ -180,7 +213,7 @@ bool TurnipWorksInChild(const Driver& d) {
         Log("vulkan: %s test hung", d.file.c_str());
         return false;
     }
-    if (!report.empty()) Log("%s (test process)", report.c_str());
+    if (!report.empty()) Log("vulkan: %s (test process)", report.c_str());
     if (WIFSIGNALED(status)) {
         Log("vulkan: %s test crashed (signal %d)", d.file.c_str(), WTERMSIG(status));
         LogChildLogcat(pid);
@@ -231,6 +264,8 @@ std::string FailedBefore() {
 void VulkanDriverAbandon() { g_turnip_pending = false; }
 
 void VulkanDriverConfirm() {
+    g_dxvk110_pending = false;
+    g_dxvk19_pending = false;
     if (!g_turnip_pending) return;
     g_turnip_pending = false;
     Log("vulkan: Turnip startup ok");
@@ -238,10 +273,19 @@ void VulkanDriverConfirm() {
 
 // From the crash handler: only open/write/close.
 void VulkanDriverCrashed() {
+    if (g_dxvk110_pending) {  // async-signal context: only open/close
+        int f = open("dxvk110_failed", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (f >= 0) close(f);
+    }
+    if (g_dxvk19_pending) {  // async-signal context: only open/write/unlink
+        unlink("dxvk19_auto");
+        int f = open("dxvk19_failed", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (f >= 0) close(f);
+    }
     if (!g_turnip_pending) return;
     int fd = open(kFailed, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
-    static const char reason[] = "\nthe game crashed during startup on Turnip (see proto-native.prev.log)\n";
+    static const char reason[] = "\nthe game crashed during startup on Turnip (see fo2-native.prev.log)\n";
     (void)!write(fd, kBuild, strlen(kBuild));
     (void)!write(fd, reason, sizeof(reason) - 1);
     close(fd);
@@ -250,7 +294,10 @@ void VulkanDriverCrashed() {
 void SelectVulkanDriver() {
     const std::string mode = Setting("vulkan_driver", "auto");
     const bool adreno = access("/dev/kgsl-3d0", F_OK) == 0;  // Qualcomm's GPU kernel driver
-    if (mode == "system" || (mode == "auto" && !adreno)) {
+    // The user's driver from the launcher (Turnip, or PanVK on a Mali) is tried on any GPU; the bundled Turnip only on Adreno.
+    const char* custom = getenv("FO2RE_CUSTOM_DRIVER");
+    if (custom && access(custom, R_OK) != 0) custom = nullptr;
+    if (mode == "system" || (mode == "auto" && !adreno && !custom)) {
         LogSystemDevice();
         return;
     }
@@ -260,8 +307,12 @@ void SelectVulkanDriver() {
     } else if (std::string why = FailedBefore(); !why.empty()) {
         Log("vulkan: Turnip failed here before: %s", why.c_str());
         std::string device;
-        if (SystemDriverApi(device) >= VK_API_VERSION_1_3) {
+        // Adreno 8xx: Qualcomm's driver reports Vulkan 1.3 but cannot run DXVK (see below), so a Turnip failure must
+        // not lock these phones onto it: Turnip is tried again at every start.
+        const bool system_unusable = GpuModel().rfind("Adreno8", 0) == 0;
+        if (!system_unusable && SystemDriverApi(device) >= VK_API_VERSION_1_3) {
             Log("vulkan: using the system driver (vulkan_driver = turnip forces Turnip)");
+            setenv("FO2RE_QCOM_SYSTEM", "1", 1);  // main.cpp: less host memory for DXVK on Qualcomm's driver
             return;
         }
         Log("vulkan: the system driver cannot run the game, trying Turnip again");
@@ -270,6 +321,27 @@ void SelectVulkanDriver() {
     // a black screen), while Turnip from Mesa 26.3 knows these GPUs; so Turnip is tried first like elsewhere.
     const std::string model = GpuModel();
     if (!model.empty()) Log("vulkan: GPU %s", model.c_str());
+    // Adreno 825 runs on Turnip's Adreno 829 entry, Adreno 810 on its own entry with the KGSL chip id added (port
+    // patches in Mesa 26.3); GMEM rendering is reported broken on both in community Turnip builds, so they draw in
+    // system memory (slower, but correct).
+    // All Adreno 8xx: Mesa 26.2/26.3's GMEM path on them is young (reports of broken graphics on an Adreno 830).
+    // turnip_debug in fo2re.ini, on any Adreno: 0 = none (8xx: GMEM again, faster; fine on an Adreno 840, #8);
+    // noubwc = no compression (screen recordings and screenshots of Turnip's frames showed garbage, #31; costs GPU).
+    const bool a8xx = model.rfind("Adreno8", 0) == 0;
+    // 8xx noubwc: full-screen noise on an Adreno 830. Adreno 840 renders fine in GMEM (#8) and sysmem cost it ~30%
+    // of its fps (#50), so it keeps only noubwc.
+    const bool a840 = model.rfind("Adreno840", 0) == 0;
+    std::string td = Setting("turnip_debug", a840 ? "noubwc" : a8xx ? "sysmem,noubwc" : "");
+    if (!td.empty() && td != "0") setenv("TU_DEBUG", td.c_str(), 0);
+    if (getenv("TU_DEBUG")) Log("vulkan: %s: Turnip with TU_DEBUG=%s", model.c_str(), getenv("TU_DEBUG"));
+    // Adreno 7xx: black bars/lines in the picture and flicker in screen recordings (Adreno 740: #31 #45): Turnip's UBWC flag hint fixes that, as on the Windows emulators. turnip_features in
+    // fo2re.ini sets FD_DEV_FEATURES ("0" = none).
+    const bool a7xx = model.rfind("Adreno7", 0) == 0;
+    const std::string fd = Setting("turnip_features", a7xx ? "enable_tp_ubwc_flag_hint=1" : "");
+    if (!fd.empty() && fd != "0") {
+        setenv("FD_DEV_FEATURES", fd.c_str(), 0);
+        Log("vulkan: %s: Turnip with FD_DEV_FEATURES=%s", model.c_str(), getenv("FD_DEV_FEATURES"));
+    }
     const char* libdir = getenv("FO2RE_NATIVE_LIB_DIR");  // set by GameActivity: the APK's extracted libraries
     if (!libdir) {
         LogSystemDevice();
@@ -279,13 +351,18 @@ void SelectVulkanDriver() {
     // The user's own driver (SetupActivity copies it from files/driver/), then the tested Turnip release, then the
     // newer Mesa for the GPUs the release does not know (Adreno 710/720).
     std::vector<Driver> drivers;
-    if (const char* custom = getenv("FO2RE_CUSTOM_DRIVER"); custom && access(custom, R_OK) == 0) {
+    if (custom) {
         std::string path = custom;
         size_t slash = path.rfind('/');
         drivers.push_back({hooks, path.substr(0, slash + 1), path.substr(slash + 1), true});
     }
-    for (const char* file : {"libvulkan_freedreno.so", "libvulkan_freedreno_next.so"}) {
-        if (access((hooks + file).c_str(), F_OK) == 0) drivers.push_back({hooks, hooks, file, false});
+    // Adreno 8xx: Mr. Purple's Turnip T30 (Mesa 26.3 with A8xx fixes; players reported our own builds drawing noise
+    // on Adreno 825/830 and T30 running fine) first, then the newer Mesa.
+    const bool a8 = model.rfind("Adreno8", 0) == 0;
+    const char* order_a8[] = {"libvulkan_purple.so", "libvulkan_freedreno_next.so", "libvulkan_freedreno.so"};
+    const char* order[] = {"libvulkan_freedreno.so", "libvulkan_freedreno_next.so"};
+    for (const char* file : a8 ? std::vector<const char*>(order_a8, order_a8 + 3) : std::vector<const char*>(order, order + 2)) {
+        if (adreno && access((hooks + file).c_str(), F_OK) == 0) drivers.push_back({hooks, hooks, file, false});
     }
     PFN_vkGetInstanceProcAddr gipa = nullptr;
     std::string device;
@@ -293,7 +370,7 @@ void SelectVulkanDriver() {
         if (!TurnipWorksInChild(d)) continue;
         std::string report;
         gipa = LoadTurnip(d, device, report);
-        Log("%s (%s)", report.c_str(), d.custom ? "the user's driver" : d.file.c_str());
+        Log("vulkan: %s (%s)", report.c_str(), d.custom ? "the user's driver" : d.file.c_str());
         break;  // a second driver in this process after a failed load is not worth the risk
     }
     if (!gipa) {

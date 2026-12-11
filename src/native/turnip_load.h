@@ -1,4 +1,4 @@
-// Loading and checking a Turnip (or user-supplied Adreno) driver through libadrenotools: shared by the game
+// Loading and checking a Turnip (or user-supplied: Turnip, PanVK) driver through libadrenotools: shared by the game
 // (vulkan_driver.cpp) and the probe program that tries a driver in a fresh process first (turnip_probe.cpp).
 // Nothing here logs: the probe reports through its output.
 #pragma once
@@ -16,7 +16,8 @@ namespace native {
 // Creates a throwaway instance to see which GPU the driver drives; returns the device name ("" if none) and puts a
 // line for the log in `report`.
 inline std::string ProbeDevice(PFN_vkGetInstanceProcAddr gipa, const char* driver, std::string& report,
-                        uint32_t* api_version = nullptr) {
+                        uint32_t* api_version = nullptr, VkDriverId* driver_id = nullptr,
+                        uint32_t* driver_version = nullptr, uint32_t* vendor = nullptr) {
     char line[256];
     auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
     if (!create) {
@@ -47,7 +48,19 @@ inline std::string ProbeDevice(PFN_vkGetInstanceProcAddr gipa, const char* drive
         VkPhysicalDeviceProperties p;
         props(device, &p);
         name = p.deviceName;
+        // Mesa 26 names Adreno 8xx "Adreno (TM) 830", without "Turnip": recognise Turnip (and PanVK) by driver ID.
+        auto props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(gipa(instance, "vkGetPhysicalDeviceProperties2"));
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        if (props2 && p.apiVersion >= VK_API_VERSION_1_2) {
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+            props2(device, &p2);
+            if (drv.driverID == VK_DRIVER_ID_MESA_TURNIP && name.find("Turnip") == std::string::npos) name = "Turnip " + name;
+            if (drv.driverID == VK_DRIVER_ID_MESA_PANVK && name.find("PanVK") == std::string::npos) name = "PanVK " + name;
+        }
+        if (driver_id) *driver_id = drv.driverID;
         if (api_version) *api_version = p.apiVersion;
+        if (driver_version) *driver_version = p.driverVersion;
+        if (vendor) *vendor = p.vendorID;
         snprintf(line, sizeof(line), "vulkan: %s sees %s (Vulkan %u.%u.%u, driver %08x, vendor %04x device %08x)",
                  driver, p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion),
                  VK_API_VERSION_PATCH(p.apiVersion), p.driverVersion, p.vendorID, p.deviceID);
@@ -80,7 +93,14 @@ inline PFN_vkGetInstanceProcAddr LoadTurnip(const Driver& d, std::string& device
         return nullptr;
     }
     uint32_t api = 0;
-    device = ProbeDevice(gipa, d.file.c_str(), report, &api);
+    VkDriverId id{};
+    device = ProbeDevice(gipa, d.file.c_str(), report, &api, &id);
+    // The user's driver on a Mali (e.g. PanVK): if it did not load, adrenotools falls back to ARM's own driver.
+    if (d.custom && id == VK_DRIVER_ID_ARM_PROPRIETARY) {
+        report += " (ARM's system driver answered: the custom driver did not load)";
+        device.clear();
+        return nullptr;
+    }
     // DXVK needs Vulkan 1.3; Turnip 26.2 offers only 1.0 on an Adreno 610, where 26.3 runs the game.
     if (!device.empty() && api < VK_API_VERSION_1_3) {
         report += " (needs Vulkan 1.3)";
