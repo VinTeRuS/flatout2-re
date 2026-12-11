@@ -136,19 +136,19 @@ public class TouchControls extends View implements SensorEventListener {
     }
 
     // Race layout: the game draws 16:9 in the middle of a wide phone, so the buttons live in the black side bars
-    // (and the corners next to them), off the car and the HUD. Left: PAUSE / RESET / LOOK, then the two big steering
-    // buttons at the bottom. Right: CAM, HAND, BRAKE with NITRO beside it, GAS at the bottom.
+    // (and the corners next to them), off the car and the HUD. Left: PAUSE / RESET, the two big steering
+    // buttons at the bottom. Right: CAM / LOOK, NITRO over GAS in the corner, HAND over BRAKE beside them.
     private final Button[] buttons = {
-        race("S_LEFT", "", K_LEFT, A_LEFT, true, false, 0, 0.82f, 40),
-        race("S_RIGHT", "", K_RIGHT, A_RIGHT, true, false, 96, 0.82f, 40),
-        race("GAS", "GAS", K_GAS, NO_ARROW, true, true, 0, 0.84f, 42),
-        race("BRAKE", "BRAKE", K_BRAKE, NO_ARROW, true, true, 0, 0.60f, 34),
-        race("NITRO", "N2O", K_NITRO, NO_ARROW, true, true, 84, 0.50f, 28),
-        race("HAND", "HAND", K_HANDBRAKE, NO_ARROW, true, true, 0, 0.37f, 28),
-        race("CAM", "CAM", K_CAM, NO_ARROW, false, true, 0, 0.12f, 21),
-        race("PAUSE", "II", K_PAUSE, NO_ARROW, false, false, 0, 0.12f, 21),
-        race("RESET", "RESET", K_RESET, NO_ARROW, false, false, 0, 0.31f, 21),
-        race("LOOK", "LOOK", K_LOOK, NO_ARROW, false, false, 0, 0.50f, 21),
+        race("S_LEFT", "", K_LEFT, A_LEFT, true, false, 0, 0.78f, 48),
+        race("S_RIGHT", "", K_RIGHT, A_RIGHT, true, false, 114, 0.78f, 48),
+        race("GAS", "GAS", K_GAS, NO_ARROW, true, true, 0, 0.80f, 50),
+        race("BRAKE", "BRAKE", K_BRAKE, NO_ARROW, true, true, 120, 0.84f, 40),
+        race("NITRO", "N2O", K_NITRO, NO_ARROW, true, true, 0, 0.48f, 32),
+        race("HAND", "HAND", K_HANDBRAKE, NO_ARROW, true, true, 118, 0.56f, 32),
+        race("CAM", "CAM", K_CAM, NO_ARROW, false, true, 0, 0.10f, 21),
+        race("LOOK", "LOOK", K_LOOK, NO_ARROW, false, true, 0, 0.30f, 21),
+        race("PAUSE", "II", K_PAUSE, NO_ARROW, false, false, 0, 0.10f, 21),
+        race("RESET", "RESET", K_RESET, NO_ARROW, false, false, 0, 0.36f, 21),
         menuArrow("M_UP", K_UP, A_UP, 130, 182),
         menuArrow("M_DOWN", K_DOWN, A_DOWN, 130, 38),
         menuArrow("M_LEFT", K_LEFT, A_LEFT, 58, 110),
@@ -380,9 +380,9 @@ public class TouchControls extends View implements SensorEventListener {
 
     private void loadLayout() {
         for (Button b : buttons) {
-            b.customX = prefs.getFloat("ui4pos" + b.id + "x", -1);
-            b.customY = prefs.getFloat("ui4pos" + b.id + "y", -1);
-            b.size = prefs.getFloat("ui4size" + b.id, 1);
+            b.customX = prefs.getFloat("ui5pos" + b.id + "x", -1);
+            b.customY = prefs.getFloat("ui5pos" + b.id + "y", -1);
+            b.size = prefs.getFloat("ui5size" + b.id, 1);
         }
     }
 
@@ -390,8 +390,8 @@ public class TouchControls extends View implements SensorEventListener {
         int w = Math.max(1, getWidth()), h = Math.max(1, getHeight());
         SharedPreferences.Editor ed = prefs.edit();
         for (Button b : buttons) {
-            ed.putFloat("ui4size" + b.id, b.size);
-            if (b.customX >= 0) ed.putFloat("ui4pos" + b.id + "x", b.cx / w).putFloat("ui4pos" + b.id + "y", b.cy / h);
+            ed.putFloat("ui5size" + b.id, b.size);
+            if (b.customX >= 0) ed.putFloat("ui5pos" + b.id + "x", b.cx / w).putFloat("ui5pos" + b.id + "y", b.cy / h);
         }
         ed.apply();
     }
@@ -401,7 +401,7 @@ public class TouchControls extends View implements SensorEventListener {
         for (Button b : buttons) {
             b.customX = b.customY = -1;
             b.size = 1;
-            ed.remove("ui4pos" + b.id + "x").remove("ui4pos" + b.id + "y").remove("ui4size" + b.id);
+            ed.remove("ui5pos" + b.id + "x").remove("ui5pos" + b.id + "y").remove("ui5size" + b.id);
         }
         selected = null;
         ed.apply();
