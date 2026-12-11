@@ -204,6 +204,12 @@ public class TouchControls extends View implements SensorEventListener {
         new Setting(RoomLink.tr("Show FPS", "Показывать FPS"), "ui_fps", new String[] {RoomLink.tr("Off", "Выкл"), RoomLink.tr("On", "Вкл")}, new int[] {0, 1}, false),
         new Setting(RoomLink.tr("Language", "Язык"), "ui_lang", new String[] {"Русский", "English"}, new int[] {0, 1}, false),
     };
+    // The panel's tabs (as in the other ports) and the settings (indices above) each shows, in order.
+    private static final String[][] TAB_NAMES = {{"Graphics", "Графика"}, {"Controls", "Управление"},
+            {"Interface", "Интерфейс"}, {"System", "Система"}};
+    private static final int[][] TABS = {{0, 1, 4, 2, 3}, {6, 9}, {11, 10, 7, 8}, {5}};
+    private int panelTab = 0;
+    private final RectF[] tabRects = new RectF[TABS.length];
     private static final int S_FILL = 4, S_TILT = 6, S_OPACITY = 7, S_SCALE = 8, S_VIBRATE = 9, S_FPS = 10, S_LANG = 11;
     // -1: from the phone's language (ui_lang)
     private static final int[] DEFAULTS = {1, 2, 0, 0, 0, 1, 0, 3, 1, 1, 0, -1};
@@ -666,6 +672,13 @@ public class TouchControls extends View implements SensorEventListener {
             startEditing();
             return;
         }
+        for (int t = 0; t < tabRects.length; t++) {
+            if (tabRects[t] != null && tabRects[t].contains(x, y)) {
+                panelTab = t;
+                buzz();
+                return;
+            }
+        }
         if (supportRect.contains(x, y)) {
             SetupActivity.openSupport(getContext());
             return;
@@ -895,26 +908,47 @@ public class TouchControls extends View implements SensorEventListener {
         supportRect.set(panel.right - pad - sw - 8 * density, panel.top + 14 * density, panel.right - pad + 8 * density,
                 panel.top + 44 * density);
         text.setTextAlign(Paint.Align.CENTER);
-        // two columns of settings
-        int rows = (settings.length + 1) / 2;
-        float rowH = (panel.height() - 116 * density) / rows;
+        // tabs
+        text.setTextAlign(Paint.Align.CENTER);
+        text.setTextSize(14 * density);
+        float tabTop = panel.top + 50 * density, tabH = 32 * density;
+        float tabW = (panel.width() - pad * 2) / TABS.length;
+        for (int t = 0; t < TABS.length; t++) {
+            RectF r = new RectF(panel.left + pad + t * tabW, tabTop, panel.left + pad + (t + 1) * tabW, tabTop + tabH);
+            tabRects[t] = r;
+            boolean on = t == panelTab;
+            text.setColor(on ? ACCENT : 0xff8a7a50);
+            c.drawText(RoomLink.tr(TAB_NAMES[t][0], TAB_NAMES[t][1]), r.centerX(), r.centerY() + 5 * density, text);
+            edge.setStrokeWidth((on ? 2.5f : 0.6f) * density);
+            edge.setColor(on ? ACCENT : 0x40ffc20e);
+            c.drawLine(r.left + 4 * density, r.bottom, r.right - 4 * density, r.bottom, edge);
+        }
+        // the tab's settings in two columns
+        int[] shown = TABS[panelTab];
+        int rows = Math.max(2, (shown.length + 1) / 2);
+        float top = tabTop + tabH + 8 * density;
+        float rowH = Math.min(52 * density, (panel.bottom - 70 * density - top) / rows);
         float colW = (panel.width() - pad * 3) / 2;
-        float top = panel.top + 54 * density;
         leftArrows.clear();
         rightArrows.clear();
-        text.setTextSize(Math.min(15 * density, rowH * 0.42f));
         for (int i = 0; i < settings.length; i++) {
+            leftArrows.add(new RectF());
+            rightArrows.add(new RectF());
+        }
+        text.setTextSize(Math.min(15 * density, rowH * 0.42f));
+        for (int k = 0; k < shown.length; k++) {
+            int i = shown[k];
             Setting s = settings[i];
-            float colLeft = panel.left + pad + (i / rows) * (colW + pad), colRight = colLeft + colW;
-            float y = top + rowH * (i % rows) + rowH / 2;
+            float colLeft = panel.left + pad + (k / rows) * (colW + pad), colRight = colLeft + colW;
+            float y = top + rowH * (k % rows) + rowH / 2;
             text.setTextAlign(Paint.Align.LEFT);
             text.setColor(0xfff0e4c8);
             c.drawText(s.label + (s.engine && !s.key.equals("fps_limit") ? " *" : ""), colLeft, y + 5 * density, text);
             float vx = colRight - 62 * density;
             RectF l = new RectF(vx - 64 * density, y - rowH / 2, vx - 32 * density, y + rowH / 2);
             RectF r = new RectF(vx + 32 * density, y - rowH / 2, vx + 64 * density, y + rowH / 2);
-            leftArrows.add(l);
-            rightArrows.add(r);
+            leftArrows.set(i, l);
+            rightArrows.set(i, r);
             text.setTextAlign(Paint.Align.CENTER);
             text.setColor(ACCENT);
             c.drawText("\u2039", l.centerX(), y + 6 * density, text);
