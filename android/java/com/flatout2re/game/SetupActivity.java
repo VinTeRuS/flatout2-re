@@ -130,7 +130,39 @@ public class SetupActivity extends Activity {
             showHelp(app, shared, found.getAbsolutePath() + " is missing: " + String.join(", ", lack));
             return;
         }
-        launch(found == app ? null : shared);
+        File shared2 = found == app ? null : shared;
+        if (crashedLastTime()) {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle(RoomLink.tr("The game crashed last time", "Игра в прошлый раз вылетела"))
+                    .setMessage(RoomLink.tr("Send the logs to the developer? They help to fix the crash.",
+                            "Отправить логи разработчику? По ним можно найти причину."))
+                    .setPositiveButton(RoomLink.tr("Send logs", "Отправить логи"), (d, w) -> LogSender.send(this))
+                    .setNegativeButton(RoomLink.tr("Play", "Играть"), (d, w) -> launch(shared2))
+                    .setCancelable(false)
+                    .show();
+            return;
+        }
+        launch(shared2);
+    }
+
+    /** True once after the game's process died of a crash (Android 11+ keeps the exit reasons). */
+    private boolean crashedLastTime() {
+        if (android.os.Build.VERSION.SDK_INT < 30) return false;
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            java.util.List<android.app.ApplicationExitInfo> exits = am.getHistoricalProcessExitReasons(null, 0, 1);
+            if (exits.isEmpty()) return false;
+            android.app.ApplicationExitInfo last = exits.get(0);
+            int r = last.getReason();
+            if (r != android.app.ApplicationExitInfo.REASON_CRASH && r != android.app.ApplicationExitInfo.REASON_CRASH_NATIVE
+                    && r != android.app.ApplicationExitInfo.REASON_ANR) return false;
+            android.content.SharedPreferences p = getSharedPreferences("controls", MODE_PRIVATE);
+            if (p.getLong("crash_seen", 0) >= last.getTimestamp()) return false;  // asked about this one already
+            p.edit().putLong("crash_seen", last.getTimestamp()).apply();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     @Override

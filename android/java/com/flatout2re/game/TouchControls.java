@@ -214,6 +214,7 @@ public class TouchControls extends View implements SensorEventListener {
     // -1: from the phone's language (ui_lang)
     private static final int[] DEFAULTS = {1, 2, 0, 0, 0, 1, 0, 3, 1, 1, 0, -1};
     private boolean panelOpen = false, restartNeeded = false;
+    private final RectF logsRect = new RectF();  // "Send logs" in the settings panel header
     private final RectF panel = new RectF(), restartRect = new RectF(), closeRect = new RectF(),
             layoutRect = new RectF();
 
@@ -679,6 +680,10 @@ public class TouchControls extends View implements SensorEventListener {
                 return;
             }
         }
+        if (logsRect.contains(x, y)) {
+            LogSender.send(getContext());
+            return;
+        }
         if (supportRect.contains(x, y)) {
             SetupActivity.openSupport(getContext());
             return;
@@ -906,6 +911,11 @@ public class TouchControls extends View implements SensorEventListener {
         c.drawText(support, panel.right - pad, panel.top + 34 * density, text);
         float sw = text.measureText(support);
         supportRect.set(panel.right - pad - sw - 8 * density, panel.top + 14 * density, panel.right - pad + 8 * density,
+                panel.top + 44 * density);
+        String logs = RoomLink.tr("Send logs", "Отправить логи");
+        float lx = panel.right - pad - sw - 28 * density;
+        c.drawText(logs, lx, panel.top + 34 * density, text);
+        logsRect.set(lx - text.measureText(logs) - 8 * density, panel.top + 14 * density, lx + 8 * density,
                 panel.top + 44 * density);
         text.setTextAlign(Paint.Align.CENTER);
         // tabs

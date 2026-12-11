@@ -67,5 +67,10 @@
             android:launchMode="singleInstance"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:preferMinimalPostProcessing="true" />
+        <provider
+            android:name="com.flatout2re.game.LogSender"
+            android:authorities="com.flatout2re.game.logs"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
