@@ -191,7 +191,7 @@ public class TouchControls extends View implements SensorEventListener {
         new Setting(RoomLink.tr("FPS limit", "Лимит FPS"), "fps_limit", new String[] {RoomLink.tr("None", "Нет"), "30", "45", "60"},
                 new int[] {0, 30, 45, 60}, true),
         new Setting(RoomLink.tr("Battery saver", "Экономия батареи"), "battery_saver", new String[] {RoomLink.tr("Off", "Выкл"), RoomLink.tr("On", "Вкл")}, new int[] {0, 1}, true),
-        new Setting(RoomLink.tr("Screen", "Экран"), "screen_fill", new String[] {"16:9", RoomLink.tr("Stretch", "Растянуть")},
+        new Setting(RoomLink.tr("Screen", "Экран"), "render_max_aspect", new String[] {RoomLink.tr("Full", "Весь"), "16:9"},
                 new int[] {0, 1}, true),
         new Setting(RoomLink.tr("GPU driver", "GPU-драйвер"), "gpu_driver", new String[] {RoomLink.tr("Built-in", "Встроенный"),
                 RoomLink.tr("Own", "Свой")}, new int[] {0, 1}, false),
@@ -422,7 +422,7 @@ public class TouchControls extends View implements SensorEventListener {
     private void layoutButtons(int w, int h) {
         final float u = density * scale;
         // the black bars beside the game's 16:9 picture; no bars (or narrow ones): a column hugging the edge
-        final float bar = settings[S_FILL].value() != 0 ? 0 : Math.max(0, (w - Math.min(w, h * 16f / 9f)) / 2);
+        final float bar = settings[S_FILL].value() == 0 ? 0 : Math.max(0, (w - Math.min(w, h * 16f / 9f)) / 2);
         for (Button b : buttons) {
             b.r = b.sizeDp * u * b.size;
             if (b.customX >= 0) {

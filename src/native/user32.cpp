@@ -804,14 +804,9 @@ void InitClientSize(int window_w, int window_h) {
     if (rh > 0 && window_h > 0) {
         g_height = rh;
         g_width = (rh * window_w / window_h + 4) & ~7;
-        // The game draws at most 16:9 and pillarboxes a wider frame itself: at 20:9 a quarter of every full-screen
-        // pass was black bars. With render_max_aspect (16:9 on Android) it renders 16:9 and the bars come from
-        // presenting into the middle of the window (PresentRect).
-#ifdef __ANDROID__
-        const bool limit = SettingInt("render_max_aspect", 1) != 0;
-#else
+        // The widescreen patches (tools/recomp/game.py) make any aspect hor+. render_max_aspect ("Экран: 16:9")
+        // renders 16:9 instead, with the bars from presenting into the middle of the window (PresentRect).
         const bool limit = SettingInt("render_max_aspect", 0) != 0;
-#endif
         if (limit && window_w * 9 > window_h * 16) g_width = (rh * 16 / 9 + 4) & ~7;
     } else {
         g_width = window_w;

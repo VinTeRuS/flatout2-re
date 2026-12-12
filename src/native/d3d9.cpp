@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <cstring>
 #include <map>
@@ -781,8 +782,33 @@ M(IDirect3DDevice9, GetDisplayMode) {
 
 bool WaitForWindow(int seconds);  // below, with the surface state
 
+// Widescreen (ThirteenAG's Flatout2.WidescreenFix): the HUD, the projection aspect and the FOV follow the back buffer
+// instead of 4:3. The recompiled code reads these floats in the unused tail of .data (tools/recomp/game.py).
+static float g_ws_hud_scale = 1.0f / 640.0f;
+static void Fo2Widescreen(uint32_t w, uint32_t h) {
+    if (!w || !h) return;
+    const float ar = float(w) / float(h);
+    g_ws_hud_scale = 1.0f / (480.0f * ar);
+    WF32(0x69be18, float(w));  // projection aspect, 4.0 / 3.0 in the image
+    WF32(0x69be1c, float(h));
+    WF32(0x903f00, g_ws_hud_scale);
+    WF32(0x903f04, (480.0f * ar - 640.0f) / 2.0f);
+    WF32(0x903f08, 4.0f * 0.017453292f * std::atan(ar * 0.75f) / float(M_PI));
+    WF32(0x903f0c, g_ws_hud_scale);
+    Log("widescreen %ux%u: hud scale %.6f, fov factor %.6f", w, h, g_ws_hud_scale, RF32(0x903f08));
+}
+
+// Entry of 0x4b4c50: 1/640 when it runs under 0x4b4bf0 called from the derby triangles (0x4c0ae8) or the text
+// background stripe (0x4bb548), the widescreen scale otherwise.
+extern "C" void Fo2TriScale(Ctx* c) {
+    const uint32_t ret = R32(c->esp), outer = R32(c->esp + 32);
+    const bool keep = ret == 0x4b4c3c && (outer == 0x4c0aed || outer == 0x4bb54d);
+    WF32(0x903f0c, keep ? 1.0f / 640.0f : g_ws_hud_scale);
+}
+
 M(IDirect3D9, CreateDevice) {
     D3DPRESENT_PARAMETERS pp = ToHost(Arg(c, 5));
+    Fo2Widescreen(pp.BackBufferWidth, pp.BackBufferHeight);
     IDirect3DDevice9* dev = nullptr;
     // The Vulkan surface needs the window on screen: if the player switched to another app during startup, the
     // device would fail with a lost surface. Wait for the window, and retry a failure that happened while it was gone.
@@ -860,6 +886,7 @@ M(IDirect3DDevice9, Reset) {
     Log("Reset %ux%u msaa %u/%u interval %u -> %08x", pp.BackBufferWidth, pp.BackBufferHeight, pp.MultiSampleType,
         pp.MultiSampleQuality, pp.PresentationInterval, uint32_t(hr));
     if (SUCCEEDED(hr) && OverrideModes()) SetClientSize(int(pp.BackBufferWidth), int(pp.BackBufferHeight));
+    if (SUCCEEDED(hr)) Fo2Widescreen(pp.BackBufferWidth, pp.BackBufferHeight);
     ToGuest(pp, Arg(c, 1));
     Return(c, uint32_t(hr), 2);
 }
