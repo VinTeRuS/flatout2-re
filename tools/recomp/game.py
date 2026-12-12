@@ -39,7 +39,6 @@ def _ws_patches():
     at(0x460217, b"\xd9\x05" + a(_HUD_640), b"\xd9\x05" + a(WS_HUD_SCALE))
     at(0x4b4c6c, b"\xd9\x05" + a(_HUD_640), b"\xd9\x05" + a(WS_TRI_SCALE))  # derby triangles etc, see Fo2TriScale
     at(0x53bbf3, b"\xd9\x05" + a(0x67db6c), b"\xd9\x05" + a(WS_HUD_OFFSET))  # HUD x offset, 0.0
-    at(0x4d0f0c, b"\xd8\x0d" + a(0x67dbec), b"\xd8\x0d" + a(WS_FOV))  # camera FOV degrees -> radians
     return out
 
 
@@ -47,3 +46,6 @@ BYTE_PATCHES = _ws_patches()
 # 0x4b4c50 (screen quad helper) takes the widescreen scale except under 0x4b4bf0 called from the two places
 # ThirteenAG restores (derby triangles, text background stripe), which keep 1/640.
 PRE_HOOKS = {0x4b4c50: "Fo2TriScale"}
+# Speed FOV boost of the chase camera (spline 0x4d0ed0 called from 0x4d7456): smaller on wide screens, see Fo2FovGate.
+# ThirteenAG's factor on one of the spline's keys (0x4d0f0c) made it larger instead: a fisheye at nitro speed on 20:9.
+GATE_HOOKS = {0x4d0ed0: "Fo2FovGate"}

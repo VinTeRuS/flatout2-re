@@ -18,7 +18,10 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.hardware.input.InputManager;
+import android.os.Build;
 import android.view.HapticFeedbackConstants;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
@@ -48,7 +51,7 @@ import java.util.Map;
  *    With "Steering: tilt" the accelerometer presses the steering keys and the steer buttons hide.
  * The gear opens the settings panel; from there the layout editor lets the player drag every button.
  */
-public class TouchControls extends View implements SensorEventListener {
+public class TouchControls extends View implements SensorEventListener, InputManager.InputDeviceListener {
     // Performance counters and the frame limiter of the native host.
     static native float nativeFps();
     static native float nativeFrameMs();
@@ -56,6 +59,7 @@ public class TouchControls extends View implements SensorEventListener {
     static native void nativeSetFpsLimit(int fps);
     // True while the game shows a menu (and before the exe is running).
     static native boolean nativeUiActive();
+    static native boolean nativePadActive();  // the game took a pad as its controller at startup (dinput.cpp)
     // FlatOut 2 colours in the shared hexagon / bracket-corner style: hazard yellow on black, orange when pressed.
     private static final int ACCENT = 0xffffc20e, ACCENT_DIM = 0xff7a5a08, ORANGE = 0xfff7941d, INK = 0xff0b0b0b,
             LABEL = 0xffffeab0;
@@ -240,6 +244,9 @@ public class TouchControls extends View implements SensorEventListener {
             glow = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
     private boolean uiActive = true;  // the game shows a menu (polled from the host)
+    private boolean padConnected;     // a pad drives the game: the buttons step aside
+    private boolean padAttached;      // a real game controller is attached
+    private boolean padHintShown;
     private final RectF gearRect = new RectF();
     private int gearPointer = -1;
     private final Map<Integer, Button> pointerButton = new HashMap<>();
@@ -286,6 +293,11 @@ public class TouchControls extends View implements SensorEventListener {
         text.setTextAlign(Paint.Align.CENTER);
         edge.setStyle(Paint.Style.STROKE);
         setHapticFeedbackEnabled(true);
+        InputManager im = (InputManager) context.getSystemService(Context.INPUT_SERVICE);
+        if (im != null) {
+            im.registerInputDeviceListener(this, null);
+            padAttached = findGamepad(im);
+        }
         // Follow the game's menu flag, and refresh the performance overlay twice a second.
         postDelayed(new Runnable() {
             int ticks;
@@ -300,6 +312,7 @@ public class TouchControls extends View implements SensorEventListener {
     }
 
     private void pollUiMode() {
+        updatePadMode();
         boolean ui;
         try {
             ui = nativeUiActive();
@@ -333,7 +346,7 @@ public class TouchControls extends View implements SensorEventListener {
 
     @Override
     public void onSensorChanged(SensorEvent ev) {
-        if (uiActive || editing || panelOpen) {
+        if (uiActive || editing || panelOpen || padConnected) {
             setTilt(false, false);
             return;
         }
@@ -489,7 +502,7 @@ public class TouchControls extends View implements SensorEventListener {
     }
 
     private boolean visible(Button b) {
-        return b.menu == uiActive && !(tilt && (b.keycode == K_LEFT || b.keycode == K_RIGHT) && !b.menu);
+        return !padConnected && b.menu == uiActive && !(tilt && (b.keycode == K_LEFT || b.keycode == K_RIGHT) && !b.menu);
     }
 
     /** The visible free button nearest to the point (the D-pad's hit areas overlap a little). */
@@ -1024,6 +1037,56 @@ public class TouchControls extends View implements SensorEventListener {
         }
     }
 
+    // ---- gamepads ----
+    // A real controller has gamepad buttons and a stick (joystick axes). Phones list built-in devices that claim
+    // SOURCE_GAMEPAD too (Xiaomi: fingerprint sensor, side keys); those have no joystick axes, and on Android 10+
+    // they are not external. The host drives the game from the pad (dinput.cpp), the touch buttons hide meanwhile.
+    private static boolean findGamepad(InputManager im) {
+        for (int id : im.getInputDeviceIds()) {
+            InputDevice d = im.getInputDevice(id);
+            if (d == null || d.isVirtual()) continue;
+            int sources = d.getSources();
+            if ((sources & InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD
+                    || (sources & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK) continue;
+            if (d.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_JOYSTICK) == null
+                    || d.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_JOYSTICK) == null) continue;
+            if (Build.VERSION.SDK_INT >= 29 && !d.isExternal()) continue;
+            return true;
+        }
+        return false;
+    }
+
+    private void updatePads() {
+        InputManager im = (InputManager) getContext().getSystemService(Context.INPUT_SERVICE);
+        padAttached = im != null && findGamepad(im);
+        updatePadMode();
+    }
+
+    // The game looks for controllers once, when it starts: a pad attached later needs a restart.
+    private void updatePadMode() {
+        boolean active;
+        try {
+            active = nativePadActive();
+        } catch (UnsatisfiedLinkError e) {
+            active = false;
+        }
+        boolean pad = padAttached && active;
+        if (padAttached && !active && !padHintShown && !uiActive) {
+            padHintShown = true;
+            android.widget.Toast.makeText(getContext(), RoomLink.ru()
+                    ? "Геймпад подключён: перезапустите игру, чтобы играть на нём"
+                    : "Gamepad connected: restart the game to play with it", android.widget.Toast.LENGTH_LONG).show();
+        }
+        if (pad == padConnected) return;
+        releaseAll();
+        padConnected = pad;
+        invalidate();
+    }
+
+    @Override public void onInputDeviceAdded(int id) { updatePads(); }
+    @Override public void onInputDeviceRemoved(int id) { updatePads(); }
+    @Override public void onInputDeviceChanged(int id) { updatePads(); }
+
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
@@ -1034,6 +1097,8 @@ public class TouchControls extends View implements SensorEventListener {
     protected void onDetachedFromWindow() {
         releaseAll();
         ((SensorManager) getContext().getSystemService(Context.SENSOR_SERVICE)).unregisterListener(this);
+        InputManager im = (InputManager) getContext().getSystemService(Context.INPUT_SERVICE);
+        if (im != null) im.unregisterInputDeviceListener(this);
         super.onDetachedFromWindow();
     }
 

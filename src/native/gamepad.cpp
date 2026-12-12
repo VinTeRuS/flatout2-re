@@ -129,4 +129,10 @@ ImportRegistrar g_xinput(kXInput);
 
 }  // namespace
 
+// The pad in XInput slot `index` (DirectInput joysticks use the same slots), nullptr when none is attached.
+SDL_GameController* GamepadSlot(uint32_t index) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return Pad(index);
+}
+
 }  // namespace native

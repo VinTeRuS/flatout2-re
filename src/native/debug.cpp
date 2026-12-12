@@ -80,10 +80,27 @@ void Run(const std::string& line) {
         if (sc == SDL_SCANCODE_UNKNOWN) {
             fprintf(g_out, "unknown key '%s'\n", name.c_str());
         } else {
+            int ms = 150;  // key NAME [MS]: hold time
+            in >> ms;
             InjectKey(sc, true);
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms > 0 ? ms : 150));
             InjectKey(sc, false);
             fprintf(g_out, "pressed %s\n", name.c_str());
+        }
+    } else if (cmd == "pad") {  // pad attach | pad a AXIS VALUE | pad b BUTTON 0/1: a virtual SDL game controller
+        static int vj = -1;
+        std::string sub;
+        int i = 0, v = 0;
+        in >> sub >> i >> v;
+        if (sub == "attach") {
+            vj = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_CONTROLLER_AXIS_MAX,
+                                           SDL_CONTROLLER_BUTTON_MAX, 0);
+            if (g_out) fprintf(g_out, "virtual pad %d: %s\n", vj, vj >= 0 && SDL_IsGameController(vj) ? "game controller" : SDL_GetError());
+        } else {
+            static SDL_Joystick* j = nullptr;
+            if (!j) j = SDL_JoystickOpen(vj >= 0 ? vj : 0);
+            int r = sub == "a" ? SDL_JoystickSetVirtualAxis(j, i, int16_t(v)) : SDL_JoystickSetVirtualButton(j, i, uint8_t(v));
+            fprintf(g_out, "pad %s %d %d -> %d\n", sub.c_str(), i, v, r);
         }
     } else if (cmd == "click") {
         int x = 0, y = 0;

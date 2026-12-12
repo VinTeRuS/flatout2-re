@@ -260,6 +260,7 @@ void PinToBigCores() {
 }
 
 namespace native { void PerfHintAddThread(int tid); }  // perf_hint.cpp
+namespace native { void PadStartup(); }  // dinput.cpp
 // DXVK's own threads feed the GPU: dxvk-cs records every D3D call the render thread makes into Vulkan commands,
 // dxvk-submit/dxvk-queue submit and present. On a small core they starve the GPU between passes (passes of 0-6
 // draws that take 0.5-6 ms on the GPU's clock). Called from Present every 2 s until all four are found: each goes on
@@ -400,6 +401,9 @@ int main(int argc, char** argv) {
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 #endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0) Fatal("SDL_Init: %s", SDL_GetError());
+    if (getenv("FO2RE_VPAD"))  // tests: a virtual pad from the start (driven by the debug console's pad command)
+        SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_CONTROLLER_AXIS_MAX, SDL_CONTROLLER_BUTTON_MAX, 0);
+    native::PadStartup();  // dinput.cpp: a pad gets a layout and becomes the controller
     // The window exists before the game asks for one: CreateWindowExW hands out this one (user32.cpp).
     g_sdl_window = SDL_CreateWindow("FlatOut 2 - port by VinTeRuS", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                     SettingInt("window_w", 1280), SettingInt("window_h", 720),  // desktop tests

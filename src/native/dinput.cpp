@@ -7,8 +7,17 @@
 //
 // Guest objects are 16-byte blocks: [0] guest vtable (import thunks), [4] index into g_devices (0 = the
 // IDirectInput8A object itself).
+#include <SDL2/SDL.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstring>
+#include <fstream>
 #include <mutex>
+#include <sstream>
+
+#include <sys/stat.h>
 #include <string>
 #include <vector>
 
@@ -19,6 +28,9 @@ namespace native {
 std::vector<uint8_t> KeyboardDiks();  // input.cpp
 bool DikDown(uint8_t dik);
 void TakeMouseMotion(int32_t* dx, int32_t* dy, int32_t* dz);
+SDL_GameController* GamepadSlot(uint32_t index);
+bool GameUiActive();                                   // d3d9.cpp
+void InjectKey(SDL_Scancode sc, bool down);            // input.cpp
 uint32_t MouseButtonMask();
 
 namespace {
@@ -27,7 +39,7 @@ constexpr uint32_t kDI_OK = 0, kDIERR_Unsupported = 0x80004001u, kDIERR_DeviceNo
                    kDIERR_ObjectNotFound = 0x80070002u, kE_NoInterface = 0x80004002u, kE_Pointer = 0x80004003u;
 
 // DIDFT_* object type bits.
-constexpr uint32_t kRelAxis = 0x01, kAxis = 0x03, kPshButton = 0x04, kButton = 0x0c,
+constexpr uint32_t kRelAxis = 0x01, kAbsAxis = 0x02, kAxis = 0x03, kPshButton = 0x04, kButton = 0x0c, kPov = 0x10,
                    kAnyInstance = 0x00ffff00u;
 constexpr uint32_t kAspectPosition = 0x100;  // DIDOI_ASPECTPOSITION
 
@@ -42,6 +54,10 @@ constexpr Guid kSysKeyboard = {0x6f1d2b61, 0xd5a0, 0x11cf, {0xbf, 0xc7, 0x44, 0x
 constexpr Guid kXAxis = {0xa36d02e0, 0xc9f3, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
 constexpr Guid kYAxis = {0xa36d02e1, 0xc9f3, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
 constexpr Guid kZAxis = {0xa36d02e2, 0xc9f3, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr Guid kRxAxis = {0xa36d02f4, 0xc9f3, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr Guid kRyAxis = {0xa36d02f5, 0xc9f3, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr Guid kRzAxis = {0xa36d02e3, 0xc9f3, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr Guid kPovGuid = {0xa36d02f2, 0xc9f3, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
 constexpr Guid kButtonGuid = {0xa36d02f0, 0xc9f3, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
 constexpr Guid kKeyGuid = {0x55728220, 0xd33c, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
 // {25e609e4-b259-11cf-bfc7-444553540000} CLSID_DirectInput8
@@ -56,7 +72,7 @@ struct Object {
     uint8_t dik;       // keyboard: key code
 };
 
-enum class Kind { Keyboard, Mouse };
+enum class Kind { Keyboard, Mouse, Pad };
 
 struct Device {
     Kind kind;
@@ -68,6 +84,9 @@ struct Device {
     std::vector<int32_t> format_ofs;
     uint32_t data_size = 0;
     bool acquired = false;
+    uint32_t slot = 0;                         // pad: XInput slot (gamepad.cpp)
+    int32_t range_min = 0, range_max = 65535;  // pad: DIPROP_RANGE of all axes
+    uint32_t deadzone = 1000;                  // pad: DIPROP_DEADZONE, 0..10000
 };
 
 const char* KeyName(uint8_t dik) {
@@ -120,6 +139,56 @@ Device MakeMouse() {
     return d;
 }
 
+// A game controller as Windows' driver for Xbox pads shows it (buttons A B X Y LB RB Back Start LS RS, the d-pad as
+// POV 0, sticks on X/Y and Rx/Ry), except that the triggers get an axis each (Z left, Rz right), resting at the centre
+// and going positive when pressed, so gas and brake can be held together.
+constexpr uint32_t kPadOfsPov = 32, kPadOfsButtons = 48;
+Device MakePad(uint32_t slot) {
+    Guid g = {0xf02e0000u + slot, 0xd5a0, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+    Device d{Kind::Pad, g, 0x15 | 2 << 8, "Gamepad", {}, {}};  // DI8DEVTYPE_GAMEPAD, STANDARD
+    d.slot = slot;
+    const struct { Guid g; const char* n; } axes[] = {{kXAxis, "X Axis"}, {kYAxis, "Y Axis"}, {kZAxis, "Z Axis"},
+                                                     {kRxAxis, "X Rotation"}, {kRyAxis, "Y Rotation"},
+                                                     {kRzAxis, "Z Rotation"}};
+    for (uint32_t i = 0; i < 6; ++i) d.objects.push_back({axes[i].g, kAbsAxis | i << 8, 4 * i, kAspectPosition, axes[i].n, 0});
+    d.objects.push_back({kPovGuid, kPov | 0u << 8, kPadOfsPov, 0, "Hat Switch", 0});
+    static const char* const kNames[] = {"A", "B", "X", "Y", "LB", "RB", "Back", "Start", "Left Stick", "Right Stick"};
+    for (uint32_t i = 0; i < 10; ++i) d.objects.push_back({kButtonGuid, kPshButton | i << 8, kPadOfsButtons + i, 0, kNames[i], 0});
+    return d;
+}
+
+// Value of pad axis `i` (object order of MakePad) in the device's range, with its dead zone.
+int32_t PadAxis(const Device& d, SDL_GameController* p, uint32_t i) {
+    static const SDL_GameControllerAxis kAxes[] = {SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY,
+                                                   SDL_CONTROLLER_AXIS_TRIGGERLEFT, SDL_CONTROLLER_AXIS_RIGHTX,
+                                                   SDL_CONTROLLER_AXIS_RIGHTY, SDL_CONTROLLER_AXIS_TRIGGERRIGHT};
+    double v = p ? SDL_GameControllerGetAxis(p, kAxes[i]) / 32767.0 : 0.0;  // -1..1, triggers 0..1
+    v = std::max(-1.0, std::min(1.0, v));
+    const double dz = std::min(d.deadzone, 9999u) / 10000.0;
+    v = std::fabs(v) <= dz ? 0.0 : (v - std::copysign(dz, v)) / (1.0 - dz);
+    const double mid = (double(d.range_min) + d.range_max) / 2, half = (double(d.range_max) - d.range_min) / 2;
+    return int32_t(std::lround(mid + v * half));
+}
+
+uint32_t PadPov(SDL_GameController* p) {
+    if (!p) return 0xffffffffu;
+    const int x = SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_DPAD_RIGHT) -
+                  SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+    const int y = SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_DPAD_DOWN) -
+                  SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_DPAD_UP);
+    static const uint32_t kPov[3][3] = {{31500, 0, 4500}, {27000, 0xffffffffu, 9000}, {22500, 18000, 13500}};
+    return kPov[y + 1][x + 1];  // hundredths of a degree clockwise from up, centred = -1
+}
+
+bool PadButton(SDL_GameController* p, uint32_t i) {
+    static const SDL_GameControllerButton kButtons[] = {
+        SDL_CONTROLLER_BUTTON_A, SDL_CONTROLLER_BUTTON_B, SDL_CONTROLLER_BUTTON_X, SDL_CONTROLLER_BUTTON_Y,
+        SDL_CONTROLLER_BUTTON_LEFTSHOULDER, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, SDL_CONTROLLER_BUTTON_BACK,
+        SDL_CONTROLLER_BUTTON_START, SDL_CONTROLLER_BUTTON_LEFTSTICK, SDL_CONTROLLER_BUTTON_RIGHTSTICK};
+    return p && i < 10 && SDL_GameControllerGetButton(p, kButtons[i]);
+}
+
+std::atomic<bool> g_pad_in_game{false};  // the game created a pad device (TouchControls hides its buttons)
 std::recursive_mutex g_mutex;
 std::vector<Device*> g_devices;  // index 0: unused (the IDirectInput8A object)
 uint32_t g_vtable_di = 0, g_vtable_dev = 0;
@@ -144,7 +213,9 @@ void FillDeviceInstance(uint32_t out, const Device& d) {
     memset(Ptr<void>(out + 4), 0, 576);
     W32(out, 580);
     memcpy(Ptr<void>(out + 4), &d.guid, 16);   // guidInstance
-    memcpy(Ptr<void>(out + 20), &d.guid, 16);  // guidProduct
+    // guidProduct: HID devices carry {PIDVID-0000-0000-0000-504944564944}; a pad passes for an Xbox 360 controller.
+    constexpr Guid kXbox360 = {0x028e045eu, 0, 0, {0, 0, 'P', 'I', 'D', 'V', 'I', 'D'}};
+    memcpy(Ptr<void>(out + 20), d.kind == Kind::Pad ? &kXbox360 : &d.guid, 16);
     W32(out + 36, d.dev_type);
     strncpy(Str(out + 40), d.name, 259);   // tszInstanceName
     strncpy(Str(out + 300), d.name, 259);  // tszProductName
@@ -168,6 +239,7 @@ bool TypeMatches(const Object& o, uint32_t filter) {
     if (classes == 0) return true;
     if ((classes & kAxis) && (o.type & kAxis)) return true;
     if ((classes & kButton) && (o.type & kButton)) return true;
+    if ((classes & kPov) && (o.type & kPov)) return true;
     return false;
 }
 
@@ -182,12 +254,105 @@ M(AddRef) { Return(c, 1, 1); }
 M(Release) { Return(c, 0, 1); }  // objects live for the whole run
 
 // ---- IDirectInput8A ----
+// The menus only read the keyboard: there pad 0 presses keys (d-pad / left stick: arrows, A: Enter, B: Esc). Start
+// is Esc everywhere (pause while driving; actions 8 and 9 stay unbound so nothing fires twice). Keys follow the
+// pad's press and release edges, so a button held into a menu (Start opening the pause menu) does not press again.
+void PadMenuKeys(SDL_GameController* p) {
+    struct Map { SDL_Scancode key; bool any_time; };
+    static const Map kMap[] = {{SDL_SCANCODE_UP, false}, {SDL_SCANCODE_DOWN, false}, {SDL_SCANCODE_LEFT, false},
+                               {SDL_SCANCODE_RIGHT, false}, {SDL_SCANCODE_RETURN, false},
+                               {SDL_SCANCODE_ESCAPE, false}, {SDL_SCANCODE_ESCAPE, true}};
+    constexpr int kN = sizeof(kMap) / sizeof(kMap[0]);
+    static bool was[kN], sent[kN];
+    const int lx = p ? SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_LEFTX) : 0;
+    const int ly = p ? SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_LEFTY) : 0;
+    auto b = [p](SDL_GameControllerButton x) { return p && SDL_GameControllerGetButton(p, x); };
+    const bool now[kN] = {b(SDL_CONTROLLER_BUTTON_DPAD_UP) || ly < -16000, b(SDL_CONTROLLER_BUTTON_DPAD_DOWN) || ly > 16000,
+                          b(SDL_CONTROLLER_BUTTON_DPAD_LEFT) || lx < -16000, b(SDL_CONTROLLER_BUTTON_DPAD_RIGHT) || lx > 16000,
+                          b(SDL_CONTROLLER_BUTTON_A), b(SDL_CONTROLLER_BUTTON_B), b(SDL_CONTROLLER_BUTTON_START)};
+    const bool ui = GameUiActive();
+    for (int i = 0; i < kN; ++i) {
+        if (now[i] && !was[i] && (ui || kMap[i].any_time)) {
+            InjectKey(kMap[i].key, true);
+            sent[i] = true;
+        } else if (sent[i] && (!now[i] || !(ui || kMap[i].any_time))) {
+            InjectKey(kMap[i].key, false);
+            sent[i] = false;
+        }
+        was[i] = now[i];
+    }
+}
+
+// FlatOut 2 on PC binds nothing to a pad until the player remaps every action in Options, and keeps the keyboard as
+// the controller. With a pad attached, the port gives it a ready layout (Savegame/am<product guid>.dat, while that is
+// missing or still the copy of the keyboard's) and makes it the controller in options.cfg unless one is chosen.
+// am*.dat: u16 2, u16 1, u32 sensitivity, dead zone, saturation; 20 x {u32 action, u32 code, u32 kind (0 key, 1 axis,
+// 2 button), i16 0, i16 direction (+-10000 for an axis)}. Actions (keyboard default): 0 handbrake (Space), 1 nitro
+// (Ctrl), 3 camera (C), 4 look back (PgDn), 5 reset (R), 7 player list (L), 8 Enter, 9 pause (Esc), 10 throttle,
+// 11 brake, 12 / 13 steer left / right, 18 / 19 gear down / up.
+constexpr char kPadGuidText[] = "444956444950000000000000028e045e";  // the Xbox 360 product guid as the game prints it
+void PadDefaults() {
+    if (!g_game_dir) return;
+    const std::string dir = std::string(g_game_dir) + "/Savegame/";
+    const std::string am = dir + "am" + kPadGuidText + ".dat";
+    bool bound = false;
+    if (std::ifstream f{am, std::ios::binary}) {
+        char b[336] = {};
+        f.read(b, sizeof b);
+        for (int i = 0; i < 20; ++i) bound |= f.gcount() == 336 && b[16 + 16 * i + 8] != 0;
+    }
+    if (!bound) {
+        struct Bind { uint32_t action, code, kind; int16_t zero = 0, dir = 0; };
+        const Bind kBinds[20] = {
+            {0, 1, 2},  {1, 0, 2},  {2, 0, 0},  {3, 6, 2},  {4, 2, 2},  {5, 3, 2},  {6, 0, 0},
+            {7, 8, 2},  {8, 0, 0},  {9, 0, 0},  {10, 5, 1, 0, 10000}, {11, 2, 1, 0, 10000},
+            {12, 0, 1, 0, -10000},  {13, 0, 1, 0, 10000}, {14, 0, 0}, {15, 0, 0}, {16, 0, 0}, {17, 0, 0},
+            {18, 4, 2}, {19, 5, 2}};
+        const uint32_t head[4] = {0x00010002u, 80, 50, 90};
+        mkdir(dir.c_str(), 0755);
+        std::ofstream f{am, std::ios::binary | std::ios::trunc};
+        f.write(reinterpret_cast<const char*>(head), sizeof head);
+        f.write(reinterpret_cast<const char*>(kBinds), sizeof kBinds);
+        Log("dinput: pad layout written to %s", am.c_str());
+    }
+    const std::string cfg = dir + "options.cfg";
+    std::ifstream in{cfg};
+    if (!in) return;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string t = ss.str();
+    const std::string zero = "Settings.Control.ControllerGuid = \"00000000000000000000000000000000\"";
+    const size_t g = t.find(zero), k = t.find("Settings.Control.Controller = 0");
+    if (g == std::string::npos || k == std::string::npos) return;
+    t.replace(k, 31, "Settings.Control.Controller = 1");
+    t.replace(t.find(zero), zero.size(), std::string("Settings.Control.ControllerGuid = \"") + kPadGuidText + "\"");
+    in.close();
+    std::ofstream{cfg, std::ios::trunc} << t;
+    Log("dinput: pad chosen as the controller in options.cfg");
+}
+
+// Pads attached now are listed after the keyboard and the mouse (the engine enumerates when its controller system
+// starts and on its controller screens). A pad that goes away stays listed and reads as centred.
+void RefreshPads() {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    for (uint32_t slot = 0; slot < 4; ++slot) {
+        if (!GamepadSlot(slot)) break;
+        bool known = false;
+        for (const Device& d : g_attached) known |= d.kind == Kind::Pad && d.slot == slot;
+        if (!known) {
+            g_attached.push_back(MakePad(slot));
+            Log("dinput: pad %u listed (%s)", slot, SDL_GameControllerName(GamepadSlot(slot)));
+        }
+    }
+}
+
 M(CreateDevice) {
     // (this, rguid, LPDIRECTINPUTDEVICE8A*, pUnkOuter)
     const Guid& g = *Ptr<Guid>(Arg(c, 1));
     for (const Device& d : g_attached) {
         if (d.guid == g) {
             W32(Arg(c, 2), NewGuest(g_vtable_dev, new Device(d)));
+            if (d.kind == Kind::Pad) g_pad_in_game = true;
             Log("dinput: CreateDevice(%s)", d.name);
             Return(c, kDI_OK, 4);
             return;
@@ -199,8 +364,9 @@ M(CreateDevice) {
 M(EnumDevices) {
     // (this, dwDevType, callback, pvRef, dwFlags); dwDevType: DI8DEVCLASS_ALL 0, POINTER 2, KEYBOARD 3, GAMECTRL 4
     uint32_t cls = Arg(c, 1), cb = Arg(c, 2), ref = Arg(c, 3);
+    RefreshPads();
     uint32_t inst = HeapAlloc(580);
-    for (const Device& d : g_attached) {
+    for (const Device& d : std::vector<Device>(g_attached)) {
         uint32_t type = d.dev_type & 0xff;
         bool match = cls == 0 || cls == 1 || (cls == 2 && type == 0x12) || (cls == 3 && type == 0x13) ||
                      (cls == 4 && type >= 0x14) || cls == type;
@@ -223,13 +389,14 @@ M(GetCapabilities) {
     // DIDEVCAPS: dwSize, dwFlags, dwDevType, dwAxes, dwButtons, dwPOVs, ...
     Device* d = Dev(Arg(c, 0));
     uint32_t out = Arg(c, 1);
-    uint32_t axes = 0, buttons = 0;
-    for (const Object& o : d->objects) (o.type & kAxis) ? ++axes : ++buttons;
+    uint32_t axes = 0, buttons = 0, povs = 0;
+    for (const Object& o : d->objects) (o.type & kAxis) ? ++axes : (o.type & kPov) ? ++povs : ++buttons;
     memset(Ptr<void>(out + 4), 0, 40);
     W32(out + 4, 1);  // DIDC_ATTACHED
     W32(out + 8, d->dev_type);
     W32(out + 12, axes);
     W32(out + 16, buttons);
+    W32(out + 20, povs);
     Return(c, kDI_OK, 2);
 }
 M(EnumObjects) {
@@ -256,8 +423,19 @@ M(GetProperty) {
             W32(hdr + 16, 0);
             Return(c, kDI_OK, 3);
             return;
-        case 2:  // DIPROP_AXISMODE: relative
-            W32(hdr + 16, 1);
+        case 2:  // DIPROP_AXISMODE: relative (mouse), absolute (pad)
+            W32(hdr + 16, d->kind == Kind::Pad ? 0 : 1);
+            Return(c, kDI_OK, 3);
+            return;
+        case 4:  // DIPROP_RANGE (DIPROPRANGE: lMin, lMax)
+            if (d->kind != Kind::Pad) break;
+            W32(hdr + 16, uint32_t(d->range_min));
+            W32(hdr + 20, uint32_t(d->range_max));
+            Return(c, kDI_OK, 3);
+            return;
+        case 5:  // DIPROP_DEADZONE
+            if (d->kind != Kind::Pad) break;
+            W32(hdr + 16, d->deadzone);
             Return(c, kDI_OK, 3);
             return;
         case 20: {  // DIPROP_KEYNAME: the engine names its keys this way; without it every key binding is "None"
@@ -278,10 +456,22 @@ M(GetProperty) {
             return;
         }
         default:
-            Return(c, kDIERR_Unsupported, 3);
+            break;
     }
+    Return(c, kDIERR_Unsupported, 3);
 }
-M(SetProperty) { Return(c, kDI_OK, 3); }
+M(SetProperty) {
+    // (this, rguidProp, DIPROPHEADER*): a pad keeps one range and dead zone for all its axes.
+    Device* d = Dev(Arg(c, 0));
+    const uint32_t prop = Arg(c, 1), hdr = Arg(c, 2);
+    if (d->kind == Kind::Pad && prop == 4 && int32_t(R32(hdr + 16)) < int32_t(R32(hdr + 20))) {
+        d->range_min = int32_t(R32(hdr + 16));
+        d->range_max = int32_t(R32(hdr + 20));
+    } else if (d->kind == Kind::Pad && prop == 5) {
+        d->deadzone = std::min(R32(hdr + 16), 10000u);
+    }
+    Return(c, kDI_OK, 3);
+}
 M(Acquire) {
     Dev(Arg(c, 0))->acquired = true;
     Return(c, kDI_OK, 1);
@@ -301,10 +491,20 @@ M(GetDeviceState) {
         TakeMouseMotion(&dx, &dy, &dz);
         buttons = MouseButtonMask();
     }
+    SDL_GameController* pad = d->kind == Kind::Pad ? GamepadSlot(d->slot) : nullptr;
+    if (d->kind == Kind::Pad && d->slot == 0) PadMenuKeys(pad);
     for (size_t i = 0; i < d->objects.size(); ++i) {
         int32_t ofs = i < d->format_ofs.size() ? d->format_ofs[i] : int32_t(d->objects[i].ofs);
         if (ofs < 0) continue;
         const Object& o = d->objects[i];
+        if (d->kind == Kind::Pad) {
+            if (o.type & kButton) {
+                if (uint32_t(ofs) < size) W8(out + uint32_t(ofs), PadButton(pad, o.ofs - kPadOfsButtons) ? 0x80 : 0);
+            } else if (uint32_t(ofs) + 4 <= size) {
+                W32(out + uint32_t(ofs), (o.type & kPov) ? PadPov(pad) : uint32_t(PadAxis(*d, pad, o.ofs / 4)));
+            }
+            continue;
+        }
         if (o.type & kAxis) {
             if (uint32_t(ofs) + 4 > size) continue;
             int32_t v = o.ofs == 0 ? dx : o.ofs == 4 ? dy : dz;
@@ -430,6 +630,12 @@ void Init() {
 
 }  // namespace
 
+// Before the game starts (main.cpp): it reads options.cfg before it looks for controllers.
+void PadStartup() {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (GamepadSlot(0)) PadDefaults();
+}
+
 // CoCreateInstance hook (misc.cpp): true when `clsid` is CLSID_DirectInput8.
 bool CreateDirectInput8(uint32_t clsid, uint32_t out, uint32_t* hr) {
     if (!(*Ptr<Guid>(clsid) == kClsidDirectInput8)) return false;
@@ -450,3 +656,10 @@ uint32_t NewDirectInput8() {
 }
 
 }  // namespace native
+
+#ifdef __ANDROID__
+#include <jni.h>
+extern "C" JNIEXPORT jboolean JNICALL Java_com_flatout2re_game_TouchControls_nativePadActive(JNIEnv*, jclass) {
+    return native::g_pad_in_game.load() ? JNI_TRUE : JNI_FALSE;
+}
+#endif
