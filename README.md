@@ -26,6 +26,10 @@ The gear button opens the settings: resolution, textures, FPS limit, battery sav
 GPU driver, steering (buttons or tilt), button opacity and size, vibration, language. **Layout** lets you move and
 resize every button.
 
+A gamepad (Xbox-style layout) works in menus and races: connect it before starting the game for analog steering,
+triggers and rumble (RT throttle, LT brake, A nitro, B handbrake, Y reset, X look back, Back camera, LB / RB gears,
+Start pause). A pad connected later drives with buttons until the next start. Touch buttons hide while it plays.
+
 ## Online
 
 Multiplayer → **ONLINE** creates a room or joins one by its 8-character code (or a `flatout2re://join/CODE` link);
