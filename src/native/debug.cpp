@@ -87,7 +87,7 @@ void Run(const std::string& line) {
             InjectKey(sc, false);
             fprintf(g_out, "pressed %s\n", name.c_str());
         }
-    } else if (cmd == "pad") {  // pad attach | pad a AXIS VALUE | pad b BUTTON 0/1: a virtual SDL game controller
+    } else if (cmd == "pad") {  // pad attach | pad detach | pad a AXIS VALUE | pad b BUTTON 0/1: a virtual SDL game controller
         static int vj = -1;
         std::string sub;
         int i = 0, v = 0;
@@ -96,9 +96,11 @@ void Run(const std::string& line) {
             vj = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_CONTROLLER_AXIS_MAX,
                                            SDL_CONTROLLER_BUTTON_MAX, 0);
             if (g_out) fprintf(g_out, "virtual pad %d: %s\n", vj, vj >= 0 && SDL_IsGameController(vj) ? "game controller" : SDL_GetError());
+        } else if (sub == "detach") {
+            if (g_out) fprintf(g_out, "detach -> %d\n", SDL_JoystickDetachVirtual(vj >= 0 ? vj : 0));
         } else {
             static SDL_Joystick* j = nullptr;
-            if (!j) j = SDL_JoystickOpen(vj >= 0 ? vj : 0);
+            if (!j || !SDL_JoystickGetAttached(j)) j = SDL_JoystickOpen(vj >= 0 ? vj : 0);
             int r = sub == "a" ? SDL_JoystickSetVirtualAxis(j, i, int16_t(v)) : SDL_JoystickSetVirtualButton(j, i, uint8_t(v));
             fprintf(g_out, "pad %s %d %d -> %d\n", sub.c_str(), i, v, r);
         }

@@ -41,7 +41,7 @@ public class LogSender extends ContentProvider {
                         | Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
                     try { ctx.startActivity(chooser); }
-                    catch (Exception e) { Toast.makeText(ctx, "Логи: " + e, Toast.LENGTH_LONG).show(); }
+                    catch (Exception e) { Toast.makeText(ctx, RoomLink.tr("Logs: ", "Логи: ") + e, Toast.LENGTH_LONG).show(); }
                 });
             } catch (Exception e) {
                 new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->

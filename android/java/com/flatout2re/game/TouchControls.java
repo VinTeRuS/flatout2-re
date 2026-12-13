@@ -59,7 +59,8 @@ public class TouchControls extends View implements SensorEventListener, InputMan
     static native void nativeSetFpsLimit(int fps);
     // True while the game shows a menu (and before the exe is running).
     static native boolean nativeUiActive();
-    static native boolean nativePadActive();  // the game took a pad as its controller at startup (dinput.cpp)
+    static native boolean nativePadActive();  // the game has its pad device (dinput.cpp)
+    static native boolean nativePadAnalog();  // ... and drives with it (otherwise through keys until a restart)
     // FlatOut 2 colours in the shared hexagon / bracket-corner style: hazard yellow on black, orange when pressed.
     private static final int ACCENT = 0xffffc20e, ACCENT_DIM = 0xff7a5a08, ORANGE = 0xfff7941d, INK = 0xff0b0b0b,
             LABEL = 0xffffeab0;
@@ -1015,9 +1016,9 @@ public class TouchControls extends View implements SensorEventListener, InputMan
         resetRect.set(cx - 162 * density, top, cx - 12 * density, top + 38 * density);
         doneRect.set(cx + 12 * density, top, cx + 162 * density, top + 38 * density);
         setRect.set(cx - 332 * density, top, cx - 182 * density, top + 38 * density);
-        drawPill(c, setRect, editMenu ? "MENU" : "RACE", false);
-        drawPill(c, resetRect, "RESET", false);
-        drawPill(c, doneRect, "DONE", true);
+        drawPill(c, setRect, editMenu ? RoomLink.tr("MENU", "МЕНЮ") : RoomLink.tr("RACE", "ГОНКА"), false);
+        drawPill(c, resetRect, RoomLink.tr("RESET", "СБРОС"), false);
+        drawPill(c, doneRect, RoomLink.tr("DONE", "ГОТОВО"), true);
         if (selected != null) {
             edge.setStrokeWidth(2.5f * density);
             edge.setColor(0xffffffff);
@@ -1062,20 +1063,23 @@ public class TouchControls extends View implements SensorEventListener, InputMan
         updatePadMode();
     }
 
-    // The game looks for controllers once, when it starts: a pad attached later needs a restart.
+    // The game reads its controller choice once, when it starts: a pad attached later plays through keys (digital
+    // steering) until the next start.
     private void updatePadMode() {
-        boolean active;
+        boolean active, analog;
         try {
             active = nativePadActive();
+            analog = nativePadAnalog();
         } catch (UnsatisfiedLinkError e) {
-            active = false;
+            active = analog = false;
         }
         boolean pad = padAttached && active;
-        if (padAttached && !active && !padHintShown && !uiActive) {
+        if (pad && !analog && !padHintShown) {
             padHintShown = true;
             android.widget.Toast.makeText(getContext(), RoomLink.ru()
-                    ? "Геймпад подключён: перезапустите игру, чтобы играть на нём"
-                    : "Gamepad connected: restart the game to play with it", android.widget.Toast.LENGTH_LONG).show();
+                    ? "Геймпад подключён. Аналоговый руль и вибрация — после перезапуска игры"
+                    : "Gamepad connected. Analog steering and rumble after a restart of the game",
+                    android.widget.Toast.LENGTH_LONG).show();
         }
         if (pad == padConnected) return;
         releaseAll();

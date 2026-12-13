@@ -150,19 +150,40 @@ Device MakePad(uint32_t slot) {
     const struct { Guid g; const char* n; } axes[] = {{kXAxis, "X Axis"}, {kYAxis, "Y Axis"}, {kZAxis, "Z Axis"},
                                                      {kRxAxis, "X Rotation"}, {kRyAxis, "Y Rotation"},
                                                      {kRzAxis, "Z Rotation"}};
-    for (uint32_t i = 0; i < 6; ++i) d.objects.push_back({axes[i].g, kAbsAxis | i << 8, 4 * i, kAspectPosition, axes[i].n, 0});
+    // X and Y are force feedback actuators (DIDFT_FFACTUATOR, DIDOI_FFACTUATOR): the engine only plays effects on
+    // a device with FF axes, the host turns them into rumble.
+    for (uint32_t i = 0; i < 6; ++i)
+        d.objects.push_back({axes[i].g, kAbsAxis | i << 8 | (i < 2 ? 0x01000000u : 0), 4 * i,
+                             kAspectPosition | (i < 2 ? 1u : 0), axes[i].n, 0});
     d.objects.push_back({kPovGuid, kPov | 0u << 8, kPadOfsPov, 0, "Hat Switch", 0});
     static const char* const kNames[] = {"A", "B", "X", "Y", "LB", "RB", "Back", "Start", "Left Stick", "Right Stick"};
     for (uint32_t i = 0; i < 10; ++i) d.objects.push_back({kButtonGuid, kPshButton | i << 8, kPadOfsButtons + i, 0, kNames[i], 0});
     return d;
 }
 
+// Pad 0 while the game's controller pad is unplugged: the keyboard's default keys (the touch controls on Android)
+// move its axes and buttons, so the pad layout of PadDefaults still drives.
+double KeyAxis(uint32_t i) {
+    switch (i) {
+        case 0: return double(DikDown(0xcd)) - DikDown(0xcb);  // Right / Left: steering
+        case 2: return DikDown(0xd0);                          // Down: brake (LT)
+        case 5: return DikDown(0xc8);                          // Up: throttle (RT)
+        default: return 0;
+    }
+}
+bool KeyButton(uint32_t i) {
+    // A nitro (Ctrl), B handbrake (Space), X look back (PgDn), Y reset (R), LB / RB gears (Z / A), Back camera (C),
+    // LS player list (L); Start stays Esc.
+    static const uint8_t kDiks[10] = {0x1d, 0x39, 0xd1, 0x13, 0x2c, 0x1e, 0x2e, 0, 0x26, 0};
+    return i < 10 && kDiks[i] && DikDown(kDiks[i]);
+}
+
 // Value of pad axis `i` (object order of MakePad) in the device's range, with its dead zone.
-int32_t PadAxis(const Device& d, SDL_GameController* p, uint32_t i) {
+int32_t PadAxis(const Device& d, SDL_GameController* p, uint32_t i, bool keys = false) {
     static const SDL_GameControllerAxis kAxes[] = {SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY,
                                                    SDL_CONTROLLER_AXIS_TRIGGERLEFT, SDL_CONTROLLER_AXIS_RIGHTX,
                                                    SDL_CONTROLLER_AXIS_RIGHTY, SDL_CONTROLLER_AXIS_TRIGGERRIGHT};
-    double v = p ? SDL_GameControllerGetAxis(p, kAxes[i]) / 32767.0 : 0.0;  // -1..1, triggers 0..1
+    double v = keys ? KeyAxis(i) : p ? SDL_GameControllerGetAxis(p, kAxes[i]) / 32767.0 : 0.0;  // -1..1, triggers 0..1
     v = std::max(-1.0, std::min(1.0, v));
     const double dz = std::min(d.deadzone, 9999u) / 10000.0;
     v = std::fabs(v) <= dz ? 0.0 : (v - std::copysign(dz, v)) / (1.0 - dz);
@@ -189,9 +210,15 @@ bool PadButton(SDL_GameController* p, uint32_t i) {
 }
 
 std::atomic<bool> g_pad_in_game{false};  // the game created a pad device (TouchControls hides its buttons)
+// The game drives with pad 0 through its action map (set before the game started). Otherwise a pad attached later
+// (the game reads its controller choice once) drives through keyboard keys until the next start.
+std::atomic<bool> g_pad_controller{false};
+// Pad buttons (DirectInput numbers) pressed in a menu: the game does not see them until released, so A closing the
+// pause menu does not fire the nitro too.
+uint32_t g_pad_menu_held = 0;
 std::recursive_mutex g_mutex;
 std::vector<Device*> g_devices;  // index 0: unused (the IDirectInput8A object)
-uint32_t g_vtable_di = 0, g_vtable_dev = 0;
+uint32_t g_vtable_di = 0, g_vtable_dev = 0, g_vtable_fx = 0;
 std::vector<Device> g_attached;  // devices EnumDevices reports
 
 Device* Dev(uint32_t guest) {
@@ -255,31 +282,57 @@ M(Release) { Return(c, 0, 1); }  // objects live for the whole run
 
 // ---- IDirectInput8A ----
 // The menus only read the keyboard: there pad 0 presses keys (d-pad / left stick: arrows, A: Enter, B: Esc). Start
-// is Esc everywhere (pause while driving; actions 8 and 9 stay unbound so nothing fires twice). Keys follow the
-// pad's press and release edges, so a button held into a menu (Start opening the pause menu) does not press again.
-void PadMenuKeys(SDL_GameController* p) {
-    struct Map { SDL_Scancode key; bool any_time; };
-    static const Map kMap[] = {{SDL_SCANCODE_UP, false}, {SDL_SCANCODE_DOWN, false}, {SDL_SCANCODE_LEFT, false},
-                               {SDL_SCANCODE_RIGHT, false}, {SDL_SCANCODE_RETURN, false},
-                               {SDL_SCANCODE_ESCAPE, false}, {SDL_SCANCODE_ESCAPE, true}};
-    constexpr int kN = sizeof(kMap) / sizeof(kMap[0]);
-    static bool was[kN], sent[kN];
-    const int lx = p ? SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_LEFTX) : 0;
-    const int ly = p ? SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_LEFTY) : 0;
+// is Esc everywhere (pause while driving; actions 8 and 9 stay unbound so nothing fires twice). Menu keys follow the
+// pad's press edges, so a button held into a menu (Start opening the pause menu) does not press again. A pad that is
+// not the game's controller also drives with the keyboard's keys (digital steering).
+void PadKeys(SDL_GameController* p) {
     auto b = [p](SDL_GameControllerButton x) { return p && SDL_GameControllerGetButton(p, x); };
-    const bool now[kN] = {b(SDL_CONTROLLER_BUTTON_DPAD_UP) || ly < -16000, b(SDL_CONTROLLER_BUTTON_DPAD_DOWN) || ly > 16000,
-                          b(SDL_CONTROLLER_BUTTON_DPAD_LEFT) || lx < -16000, b(SDL_CONTROLLER_BUTTON_DPAD_RIGHT) || lx > 16000,
-                          b(SDL_CONTROLLER_BUTTON_A), b(SDL_CONTROLLER_BUTTON_B), b(SDL_CONTROLLER_BUTTON_START)};
-    const bool ui = GameUiActive();
-    for (int i = 0; i < kN; ++i) {
-        if (now[i] && !was[i] && (ui || kMap[i].any_time)) {
-            InjectKey(kMap[i].key, true);
-            sent[i] = true;
-        } else if (sent[i] && (!now[i] || !(ui || kMap[i].any_time))) {
-            InjectKey(kMap[i].key, false);
-            sent[i] = false;
+    auto ax = [p](SDL_GameControllerAxis a) { return p ? int(SDL_GameControllerGetAxis(p, a)) : 0; };
+    const int lx = ax(SDL_CONTROLLER_AXIS_LEFTX), ly = ax(SDL_CONTROLLER_AXIS_LEFTY);
+    const bool ui = GameUiActive(), keys_drive = !g_pad_controller && !ui;
+    struct Menu { bool now; SDL_Scancode key; bool any_time; int button = -1; };
+    const Menu menu[] = {
+        {b(SDL_CONTROLLER_BUTTON_DPAD_UP) || ly < -16000, SDL_SCANCODE_UP, false},
+        {b(SDL_CONTROLLER_BUTTON_DPAD_DOWN) || ly > 16000, SDL_SCANCODE_DOWN, false},
+        {b(SDL_CONTROLLER_BUTTON_DPAD_LEFT) || lx < -16000, SDL_SCANCODE_LEFT, false},
+        {b(SDL_CONTROLLER_BUTTON_DPAD_RIGHT) || lx > 16000, SDL_SCANCODE_RIGHT, false},
+        {b(SDL_CONTROLLER_BUTTON_A), SDL_SCANCODE_RETURN, false, 0},
+        {b(SDL_CONTROLLER_BUTTON_B), SDL_SCANCODE_ESCAPE, false, 1},
+        {b(SDL_CONTROLLER_BUTTON_START), SDL_SCANCODE_ESCAPE, true}};
+    constexpr int kM = sizeof(menu) / sizeof(menu[0]);
+    static bool was[kM], armed[kM];
+    bool want[SDL_NUM_SCANCODES] = {};
+    g_pad_menu_held = 0;
+    for (int i = 0; i < kM; ++i) {
+        if (menu[i].now && !was[i] && (ui || menu[i].any_time)) armed[i] = true;
+        if (!menu[i].now) armed[i] = false;
+        was[i] = menu[i].now;
+        if (armed[i] && (ui || menu[i].any_time)) want[menu[i].key] = true;
+        if (armed[i] && menu[i].button >= 0) g_pad_menu_held |= 1u << menu[i].button;
+    }
+    if (keys_drive) {  // the keyboard's default keys (am0...0.dat)
+        const struct { bool now; SDL_Scancode key; } drive[] = {
+            {ax(SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 8000, SDL_SCANCODE_UP},
+            {ax(SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 8000, SDL_SCANCODE_DOWN},
+            {lx < -12000 || b(SDL_CONTROLLER_BUTTON_DPAD_LEFT), SDL_SCANCODE_LEFT},
+            {lx > 12000 || b(SDL_CONTROLLER_BUTTON_DPAD_RIGHT), SDL_SCANCODE_RIGHT},
+            {b(SDL_CONTROLLER_BUTTON_A) && !(g_pad_menu_held & 1), SDL_SCANCODE_LCTRL},
+            {b(SDL_CONTROLLER_BUTTON_B) && !(g_pad_menu_held & 2), SDL_SCANCODE_SPACE},
+            {b(SDL_CONTROLLER_BUTTON_X), SDL_SCANCODE_PAGEDOWN},   {b(SDL_CONTROLLER_BUTTON_Y), SDL_SCANCODE_R},
+            {b(SDL_CONTROLLER_BUTTON_BACK), SDL_SCANCODE_C},       {b(SDL_CONTROLLER_BUTTON_LEFTSTICK), SDL_SCANCODE_L},
+            {b(SDL_CONTROLLER_BUTTON_LEFTSHOULDER), SDL_SCANCODE_Z}, {b(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER), SDL_SCANCODE_A}};
+        for (const auto& d : drive) want[d.key] |= d.now;
+    }
+    static bool sent[SDL_NUM_SCANCODES];
+    static const SDL_Scancode kUsed[] = {SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
+                                         SDL_SCANCODE_RETURN, SDL_SCANCODE_ESCAPE, SDL_SCANCODE_LCTRL, SDL_SCANCODE_SPACE,
+                                         SDL_SCANCODE_PAGEDOWN, SDL_SCANCODE_R, SDL_SCANCODE_C, SDL_SCANCODE_L,
+                                         SDL_SCANCODE_Z, SDL_SCANCODE_A};
+    for (SDL_Scancode k : kUsed) {
+        if (want[k] != sent[k]) {
+            InjectKey(k, want[k]);
+            sent[k] = want[k];
         }
-        was[i] = now[i];
     }
 }
 
@@ -291,12 +344,12 @@ void PadMenuKeys(SDL_GameController* p) {
 // (Ctrl), 3 camera (C), 4 look back (PgDn), 5 reset (R), 7 player list (L), 8 Enter, 9 pause (Esc), 10 throttle,
 // 11 brake, 12 / 13 steer left / right, 18 / 19 gear down / up.
 constexpr char kPadGuidText[] = "444956444950000000000000028e045e";  // the Xbox 360 product guid as the game prints it
-void PadDefaults() {
+void PadDefaults(bool present) {
     if (!g_game_dir) return;
     const std::string dir = std::string(g_game_dir) + "/Savegame/";
     const std::string am = dir + "am" + kPadGuidText + ".dat";
-    bool bound = false;
-    if (std::ifstream f{am, std::ios::binary}) {
+    bool bound = !present;  // without a pad only options.cfg goes back to the keyboard
+    if (present) if (std::ifstream f{am, std::ios::binary}) {
         char b[336] = {};
         f.read(b, sizeof b);
         for (int i = 0; i < 20; ++i) bound |= f.gcount() == 336 && b[16 + 16 * i + 8] != 0;
@@ -322,26 +375,36 @@ void PadDefaults() {
     ss << in.rdbuf();
     std::string t = ss.str();
     const std::string zero = "Settings.Control.ControllerGuid = \"00000000000000000000000000000000\"";
+    const std::string pad = std::string("Settings.Control.ControllerGuid = \"") + kPadGuidText + "\"";
     const size_t g = t.find(zero), k = t.find("Settings.Control.Controller = 0");
-    if (g == std::string::npos || k == std::string::npos) return;
-    t.replace(k, 31, "Settings.Control.Controller = 1");
-    t.replace(t.find(zero), zero.size(), std::string("Settings.Control.ControllerGuid = \"") + kPadGuidText + "\"");
-    in.close();
-    std::ofstream{cfg, std::ios::trunc} << t;
-    Log("dinput: pad chosen as the controller in options.cfg");
+    const size_t gp = t.find(pad), kp = t.find("Settings.Control.Controller = 1");
+    if (!present && gp != std::string::npos && kp != std::string::npos) {  // the pad is gone: the keyboard drives
+        t.replace(kp, 31, "Settings.Control.Controller = 0");
+        t.replace(t.find(pad), pad.size(), zero);
+        in.close();
+        std::ofstream{cfg, std::ios::trunc} << t;
+        Log("dinput: no pad, keyboard chosen as the controller in options.cfg");
+    } else if (present && g != std::string::npos && k != std::string::npos) {
+        t.replace(k, 31, "Settings.Control.Controller = 1");
+        t.replace(t.find(zero), zero.size(), pad);
+        in.close();
+        std::ofstream{cfg, std::ios::trunc} << t;
+        Log("dinput: pad chosen as the controller in options.cfg");
+    }
+    g_pad_controller = t.find(pad) != std::string::npos;
 }
 
 // Pads attached now are listed after the keyboard and the mouse (the engine enumerates when its controller system
-// starts and on its controller screens). A pad that goes away stays listed and reads as centred.
+// starts and on its controller screens). A pad that goes away stays listed (pad 0 then reads the keys, see KeyAxis).
 void RefreshPads() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     for (uint32_t slot = 0; slot < 4; ++slot) {
-        if (!GamepadSlot(slot)) break;
+        if (slot > 0 && !GamepadSlot(slot)) break;  // slot 0 is always there: a pad may come during the session
         bool known = false;
         for (const Device& d : g_attached) known |= d.kind == Kind::Pad && d.slot == slot;
         if (!known) {
             g_attached.push_back(MakePad(slot));
-            Log("dinput: pad %u listed (%s)", slot, SDL_GameControllerName(GamepadSlot(slot)));
+            Log("dinput: pad %u listed (%s)", slot, GamepadSlot(slot) ? SDL_GameControllerName(GamepadSlot(slot)) : "none yet");
         }
     }
 }
@@ -392,7 +455,7 @@ M(GetCapabilities) {
     uint32_t axes = 0, buttons = 0, povs = 0;
     for (const Object& o : d->objects) (o.type & kAxis) ? ++axes : (o.type & kPov) ? ++povs : ++buttons;
     memset(Ptr<void>(out + 4), 0, 40);
-    W32(out + 4, 1);  // DIDC_ATTACHED
+    W32(out + 4, d->kind == Kind::Pad ? 0x101 : 1);  // DIDC_ATTACHED, DIDC_FORCEFEEDBACK
     W32(out + 8, d->dev_type);
     W32(out + 12, axes);
     W32(out + 16, buttons);
@@ -480,6 +543,7 @@ M(Unacquire) {
     Dev(Arg(c, 0))->acquired = false;
     Return(c, kDI_OK, 1);
 }
+void PadRumble(SDL_GameController* p);  // below, with the effects
 M(GetDeviceState) {
     // (this, cbData, lpvData): values of the objects at the offsets of the installed data format.
     Device* d = Dev(Arg(c, 0));
@@ -492,16 +556,22 @@ M(GetDeviceState) {
         buttons = MouseButtonMask();
     }
     SDL_GameController* pad = d->kind == Kind::Pad ? GamepadSlot(d->slot) : nullptr;
-    if (d->kind == Kind::Pad && d->slot == 0) PadMenuKeys(pad);
+    if (d->kind == Kind::Pad && d->slot == 0) {
+        PadKeys(pad);
+        PadRumble(pad);
+    }
+    const bool keys = d->kind == Kind::Pad && d->slot == 0 && !pad && g_pad_controller;
     for (size_t i = 0; i < d->objects.size(); ++i) {
         int32_t ofs = i < d->format_ofs.size() ? d->format_ofs[i] : int32_t(d->objects[i].ofs);
         if (ofs < 0) continue;
         const Object& o = d->objects[i];
         if (d->kind == Kind::Pad) {
             if (o.type & kButton) {
-                if (uint32_t(ofs) < size) W8(out + uint32_t(ofs), PadButton(pad, o.ofs - kPadOfsButtons) ? 0x80 : 0);
+                const uint32_t n = o.ofs - kPadOfsButtons;
+                const bool down = (keys ? KeyButton(n) : PadButton(pad, n)) && !(d->slot == 0 && (g_pad_menu_held >> n & 1));
+                if (uint32_t(ofs) < size) W8(out + uint32_t(ofs), down ? 0x80 : 0);
             } else if (uint32_t(ofs) + 4 <= size) {
-                W32(out + uint32_t(ofs), (o.type & kPov) ? PadPov(pad) : uint32_t(PadAxis(*d, pad, o.ofs / 4)));
+                W32(out + uint32_t(ofs), (o.type & kPov) ? PadPov(pad) : uint32_t(PadAxis(*d, pad, o.ofs / 4, keys)));
             }
             continue;
         }
@@ -570,14 +640,138 @@ M(GetDeviceInfo) {
 }
 M(DevRunControlPanel) { Return(c, kDI_OK, 3); }
 M(DevInitialize) { Return(c, kDI_OK, 4); }
-M(CreateEffect) {
-    if (Arg(c, 3)) W32(Arg(c, 3), 0);
-    Return(c, kDIERR_Unsupported, 5);
+// ---- force feedback as rumble ----
+// The engine drives a wheel: a constant force (the steering torque, swinging hard on bumps and hits), a spring, a
+// damper and, on events, periodic effects. A pad cannot push back, so periodic effects shake it by their magnitude
+// and the constant force by how fast it changes; spring and damper are silent. The pad is updated every frame.
+struct Effect {
+    uint32_t type = 0;      // GUID Data1: 13541c20 constant, 21 ramp, 22..26 periodic, 27.. conditions
+    double level = 0;       // 0..1 from the type-specific parameters and the gain
+    bool playing = false;
+    uint32_t duration_ms = 0;  // 0: until stopped
+    uint64_t until_ms = 0;     // end of the current play, 0: until stopped
+    void Play() {
+        playing = true;
+        until_ms = duration_ms ? SDL_GetTicks64() + duration_ms : 0;
+    }
+};
+std::vector<Effect> g_effects;
+
+uint64_t NowMs() { return SDL_GetTicks64(); }
+
+void ReadEffect(Effect& e, uint32_t p, uint32_t flags) {
+    // DIEFFECT: dwSize, dwFlags, dwDuration @8, dwSamplePeriod, dwGain @16, ..., cbTypeSpecificParams @44,
+    // lpvTypeSpecificParams @48
+    const double gain = (flags & 0x4) ? std::min(R32(p + 16), 10000u) / 10000.0 : 1.0;  // DIEP_GAIN
+    if (flags & 0x100) {  // DIEP_TYPESPECIFICPARAMS
+        const uint32_t tp = R32(p + 48), cb = R32(p + 44);
+        double m = 0;
+        if (tp && e.type == 0x13541c20 && cb >= 4) {
+            m = std::abs(int32_t(R32(tp))) / 10000.0;
+        } else if (tp && e.type == 0x13541c21 && cb >= 8) {
+            m = std::max(std::abs(int32_t(R32(tp))), std::abs(int32_t(R32(tp + 4)))) / 10000.0;
+        } else if (tp && e.type >= 0x13541c22 && e.type <= 0x13541c26 && cb >= 16) {
+            m = std::min(R32(tp), 10000u) / 10000.0;
+        }
+        e.level = std::min(1.0, m * gain);
+    }
+    if (flags & 0x1) {  // DIEP_DURATION, microseconds, INFINITE = -1
+        const uint32_t us = R32(p + 8);
+        e.duration_ms = us == 0xffffffffu ? 0 : std::max(1u, us / 1000);
+    }
 }
+
+Effect* Fx(uint32_t guest) { return &g_effects[R32(guest + 4)]; }  // with g_mutex held
+
+// Sets the pad's motors from every playing effect (game thread, once a frame).
+void PadRumble(SDL_GameController* p) {
+    if (!p) return;
+    static double sent = -1, constant_avg = 0;
+    static uint64_t sent_at = 0;
+    double periodic = 0, constant = 0;
+    const uint64_t now = NowMs();
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        for (Effect& e : g_effects) {
+            if (e.playing && e.until_ms && now >= e.until_ms) e.playing = false;
+            if (!e.playing) continue;
+            if (e.type == 0x13541c20 || e.type == 0x13541c21) constant = std::max(constant, e.level);
+            else if (e.type >= 0x13541c22 && e.type <= 0x13541c26) periodic = std::max(periodic, e.level);
+        }
+    }
+    const double jolt = std::min(1.0, 2.0 * std::fabs(constant - constant_avg));  // what the slow average misses
+    constant_avg += (constant - constant_avg) * 0.15;
+    double level = std::max(periodic, jolt);
+    if (level < 0.08) level = 0;
+    if (std::fabs(level - sent) < 0.03 && now - sent_at < 80) return;
+    SDL_GameControllerRumble(p, uint16_t(level * 0xffff), uint16_t(level * 0xc000), 120);
+    sent = level;
+    sent_at = now;
+}
+
+M(CreateEffect) {
+    // (this, rguid, LPCDIEFFECT, LPDIRECTINPUTEFFECT*, pUnkOuter)
+    Device* d = Dev(Arg(c, 0));
+    if (d->kind != Kind::Pad || !Arg(c, 1) || !Arg(c, 3)) {
+        if (Arg(c, 3)) W32(Arg(c, 3), 0);
+        Return(c, kDIERR_Unsupported, 5);
+        return;
+    }
+    Effect e;
+    e.type = R32(Arg(c, 1));
+    if (Arg(c, 2)) ReadEffect(e, Arg(c, 2), 0x105);  // gain, duration, type-specific parameters
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    const uint32_t g = HeapAlloc(16);
+    W32(g, g_vtable_fx);
+    W32(g + 4, uint32_t(g_effects.size()));
+    g_effects.push_back(e);
+    W32(Arg(c, 3), g);
+    Return(c, kDI_OK, 5);
+}
+// ---- IDirectInputEffect ----
+M(FxInitialize) { Return(c, kDI_OK, 4); }
+M(FxGetEffectGuid) { Return(c, kDIERR_Unsupported, 2); }
+M(FxGetParameters) { Return(c, kDIERR_Unsupported, 3); }
+M(FxSetParameters) {
+    // (this, LPCDIEFFECT, dwFlags): DIEP_START 0x20000000 starts it as well
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Effect* e = Fx(Arg(c, 0));
+    ReadEffect(*e, Arg(c, 1), Arg(c, 2));
+    if (Arg(c, 2) & 0x20000000u) e->Play();
+    Return(c, kDI_OK, 3);
+}
+M(FxStart) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Fx(Arg(c, 0))->Play();
+    Return(c, kDI_OK, 3);
+}
+M(FxStop) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Fx(Arg(c, 0))->playing = false;
+    Return(c, kDI_OK, 1);
+}
+M(FxGetEffectStatus) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (Arg(c, 1)) W32(Arg(c, 1), Fx(Arg(c, 0))->playing ? 1 : 0);  // DIEGES_PLAYING
+    Return(c, kDI_OK, 2);
+}
+M(FxDownload) { Return(c, kDI_OK, 1); }
+M(FxUnload) { Return(c, kDI_OK, 1); }
+M(FxEscape) { Return(c, kDIERR_Unsupported, 2); }
 M(EnumEffects) { Return(c, kDI_OK, 4); }
 M(GetEffectInfo) { Return(c, kDIERR_Unsupported, 3); }
-M(GetForceFeedbackState) { Return(c, kDIERR_Unsupported, 2); }
-M(SendForceFeedbackCommand) { Return(c, kDIERR_Unsupported, 2); }
+M(GetForceFeedbackState) {
+    if (Arg(c, 1)) W32(Arg(c, 1), 0x200);  // DIGFFS_ACTUATORSON
+    Return(c, Dev(Arg(c, 0))->kind == Kind::Pad ? kDI_OK : kDIERR_Unsupported, 2);
+}
+M(SendForceFeedbackCommand) {
+    // DISFFC_RESET 1 / STOPALL 2 stop every effect; PAUSE, CONTINUE, actuators on/off need nothing here.
+    if (Arg(c, 1) & 3) {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        for (Effect& e : g_effects) e.playing = false;
+    }
+    Return(c, Dev(Arg(c, 0))->kind == Kind::Pad ? kDI_OK : kDIERR_Unsupported, 2);
+}
 M(EnumCreatedEffectObjects) { Return(c, kDI_OK, 4); }
 M(Escape) { Return(c, kDIERR_Unsupported, 2); }
 M(Poll) { Return(c, 1, 1); }  // DI_NOEFFECT: not a polled device
@@ -593,6 +787,10 @@ M(GetImageInfo) { Return(c, kDIERR_Unsupported, 2); }
 const ImportFn kDiMethods[] = {
     QueryInterface, AddRef, Release, CreateDevice, EnumDevices, GetDeviceStatus, RunControlPanel, DiInitialize,
     FindDevice, EnumDevicesBySemantics, ConfigureDevices,
+};
+const ImportFn kFxMethods[] = {
+    QueryInterface, AddRef, Release, FxInitialize, FxGetEffectGuid, FxGetParameters, FxSetParameters, FxStart,
+    FxStop, FxGetEffectStatus, FxDownload, FxUnload, FxEscape,
 };
 const ImportFn kDevMethods[] = {
     QueryInterface, AddRef, Release, GetCapabilities, EnumObjects, GetProperty, SetProperty, Acquire, Unacquire,
@@ -618,10 +816,12 @@ uint32_t BuildVtable(const char* prefix, const ImportFn* fns, size_t n) {
 void Init() {
     static std::once_flag once;
     std::call_once(once, [] {
-        constexpr size_t kD = sizeof(kDiMethods) / sizeof(ImportFn), kV = sizeof(kDevMethods) / sizeof(ImportFn);
-        g_defs.reserve(kD + kV);  // ImportDef pointers must stay valid
+        constexpr size_t kD = sizeof(kDiMethods) / sizeof(ImportFn), kV = sizeof(kDevMethods) / sizeof(ImportFn),
+                         kF = sizeof(kFxMethods) / sizeof(ImportFn);
+        g_defs.reserve(kD + kV + kF);  // ImportDef pointers must stay valid
         g_vtable_di = BuildVtable("IDirectInput8A", kDiMethods, kD);
         g_vtable_dev = BuildVtable("IDirectInputDevice8A", kDevMethods, kV);
+        g_vtable_fx = BuildVtable("IDirectInputEffect", kFxMethods, kF);
         g_devices.push_back(nullptr);
         g_attached.push_back(MakeKeyboard());
         g_attached.push_back(MakeMouse());
@@ -633,7 +833,7 @@ void Init() {
 // Before the game starts (main.cpp): it reads options.cfg before it looks for controllers.
 void PadStartup() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    if (GamepadSlot(0)) PadDefaults();
+    PadDefaults(GamepadSlot(0) != nullptr);
 }
 
 // CoCreateInstance hook (misc.cpp): true when `clsid` is CLSID_DirectInput8.
@@ -661,5 +861,9 @@ uint32_t NewDirectInput8() {
 #include <jni.h>
 extern "C" JNIEXPORT jboolean JNICALL Java_com_flatout2re_game_TouchControls_nativePadActive(JNIEnv*, jclass) {
     return native::g_pad_in_game.load() ? JNI_TRUE : JNI_FALSE;
+}
+// The pad is the game's controller (analog steering, rumble); false: it drives through keys until a restart.
+extern "C" JNIEXPORT jboolean JNICALL Java_com_flatout2re_game_TouchControls_nativePadAnalog(JNIEnv*, jclass) {
+    return native::g_pad_controller.load() ? JNI_TRUE : JNI_FALSE;
 }
 #endif
