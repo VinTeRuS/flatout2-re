@@ -793,7 +793,7 @@ bool WaitForWindow(int seconds);  // below, with the surface state
 // Widescreen (ThirteenAG's Flatout2.WidescreenFix): the HUD, the projection aspect and the FOV follow the back buffer
 // instead of 4:3. The recompiled code reads these floats in the unused tail of .data (tools/recomp/game.py).
 static float g_ws_hud_scale = 1.0f / 640.0f;
-static float g_ws_fov_speed = 1.0f;  // speed FOV boost factor, (4/3) / aspect on screens wider than 4:3
+static float g_ws_fov_speed = 1.0f;  // speed FOV boost factor, (4/3) / aspect on screens wider than 4:3 (0x903f08)
 static void Fo2Widescreen(uint32_t w, uint32_t h) {
     if (!w || !h) return;
     const float ar = float(w) / float(h);
@@ -804,22 +804,8 @@ static void Fo2Widescreen(uint32_t w, uint32_t h) {
     WF32(0x903f04, (480.0f * ar - 640.0f) / 2.0f);
     WF32(0x903f0c, g_ws_hud_scale);
     g_ws_fov_speed = std::min(1.0f, 4.0f / 3.0f / ar);
+    WF32(0x903f08, 0.017453292f * g_ws_fov_speed);  // degrees -> radians of the speed FOV boost (game.py 0x4d0f0c)
     Log("widescreen %ux%u: hud scale %.6f, speed fov x%.2f", w, h, g_ws_hud_scale, g_ws_fov_speed);
-}
-
-// The chase camera widens its (vertical) FOV with speed: 0x4d73xx evaluates a spline of the speed (0x4d0ed0, degrees
-// in, radians in st0) into camera+0x114. The projection already takes the real aspect, so a wide screen gets the same
-// boost as 4:3 plus far more stretched periphery; nitro speeds made it a fisheye on 20:9. The boost shrinks by
-// (4/3) / aspect there. Other users of the spline class are left alone.
-static thread_local bool tl_fov_inside;
-extern "C" int Fo2FovGate(Ctx* c) {
-    if (tl_fov_inside || R32(c->esp) != 0x4d7456) return 0;
-    static const RecompFn orig = RecompLookup(0x4d0ed0);
-    tl_fov_inside = true;
-    orig(c);
-    tl_fov_inside = false;
-    c->st[c->st_top & 7] *= double(g_ws_fov_speed);
-    return 1;
 }
 
 // Entry of 0x4b4c50: 1/640 when it runs under 0x4b4bf0 called from the derby triangles (0x4c0ae8) or the text
