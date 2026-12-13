@@ -52,7 +52,7 @@ public class GameActivity extends SDLActivity {
         java.io.File ext = getExternalFilesDir(null);
         boolean f110 = forced.equals("110") || forced.equals("1.10");
         boolean f19 = forced.equals("19") || forced.equals("1.9");
-        // vulkan_driver.cpp leaves dxvk19_auto where ARM's driver is older than r49 (DXVK 2.x draws garbage there)
+        // vulkan_driver.cpp leaves dxvk19_auto where ARM's driver is r38 or older (DXVK 2.x draws garbage there)
         boolean oldArm = ext != null && new java.io.File(ext, "dxvk19_auto").exists();
         if (!f110 && !f19 && !(oldArm && Os.getenv("FO2RE_CUSTOM_DRIVER") == null)) {
             // Adreno: Turnip brings Vulkan 1.3, unless it failed on this GPU (Adreno 5xx: Qualcomm's own 1.1 driver only)
