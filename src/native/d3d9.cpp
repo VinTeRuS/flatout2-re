@@ -793,7 +793,6 @@ bool WaitForWindow(int seconds);  // below, with the surface state
 // Widescreen (ThirteenAG's Flatout2.WidescreenFix): the HUD, the projection aspect and the FOV follow the back buffer
 // instead of 4:3. The recompiled code reads these floats in the unused tail of .data (tools/recomp/game.py).
 static float g_ws_hud_scale = 1.0f / 640.0f;
-static float g_ws_fov_speed = 1.0f;  // speed FOV boost factor, (4/3) / aspect on screens wider than 4:3 (0x903f08)
 static void Fo2Widescreen(uint32_t w, uint32_t h) {
     if (!w || !h) return;
     const float ar = float(w) / float(h);
@@ -803,9 +802,8 @@ static void Fo2Widescreen(uint32_t w, uint32_t h) {
     WF32(0x903f00, g_ws_hud_scale);
     WF32(0x903f04, (480.0f * ar - 640.0f) / 2.0f);
     WF32(0x903f0c, g_ws_hud_scale);
-    g_ws_fov_speed = std::min(1.0f, 4.0f / 3.0f / ar);
-    WF32(0x903f08, 0.017453292f * g_ws_fov_speed);  // degrees -> radians of the speed FOV boost (game.py 0x4d0f0c)
-    Log("widescreen %ux%u: hud scale %.6f, speed fov x%.2f", w, h, g_ws_hud_scale, g_ws_fov_speed);
+    WF32(0x903f08, 4.0f * 0.017453292f * std::atan(ar * 0.75f) / float(M_PI));
+    Log("widescreen %ux%u: hud scale %.6f, fov factor %.6f", w, h, g_ws_hud_scale, RF32(0x903f08));
 }
 
 // Entry of 0x4b4c50: 1/640 when it runs under 0x4b4bf0 called from the derby triangles (0x4c0ae8) or the text

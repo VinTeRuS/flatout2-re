@@ -39,9 +39,7 @@ def _ws_patches():
     at(0x460217, b"\xd9\x05" + a(_HUD_640), b"\xd9\x05" + a(WS_HUD_SCALE))
     at(0x4b4c6c, b"\xd9\x05" + a(_HUD_640), b"\xd9\x05" + a(WS_TRI_SCALE))  # derby triangles etc, see Fo2TriScale
     at(0x53bbf3, b"\xd9\x05" + a(0x67db6c), b"\xd9\x05" + a(WS_HUD_OFFSET))  # HUD x offset, 0.0
-    # Speed FOV boost of the chase camera (spline 0x4d0ed0, degrees -> radians here): scaled by (4/3) / aspect, see
-    # Fo2Widescreen. ThirteenAG's factor here made it larger instead (a fisheye at nitro speed on 20:9).
-    at(0x4d0f0c, b"\xd8\x0d" + a(0x67dbec), b"\xd8\x0d" + a(WS_FOV))
+    at(0x4d0f0c, b"\xd8\x0d" + a(0x67dbec), b"\xd8\x0d" + a(WS_FOV))  # camera FOV degrees -> radians
     return out
 
 
