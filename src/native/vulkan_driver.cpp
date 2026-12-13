@@ -50,10 +50,11 @@ uint32_t SystemDriverApi(std::string& device) {
     uint32_t api = 0, version = 0, vendor = 0;
     VkDriverId id{};
     device = ProbeDevice(gipa, "system driver", report, &api, &id, &version, &vendor);
-    // ARM's driver r38 and older (Mali-G57/G68/G715 with driver 09801000: #10 #36 #7 #15) draws DXVK 2.x's 3D and
-    // textures as garbage with no error, while r49+ is fine. GameActivity's auto mode reads this file at the next
+    // ARM's driver below r49 (Mali-G57/G68/G715 with r38 09801000: #10 #36 #7 #15; Mali-G615 with r44 0b001000: black
+    // world, then a crash in DxvkUnboundResources without nullDescriptor) draws DXVK 2.x's 3D and textures as garbage,
+    // while r49+ is fine. GameActivity's auto mode reads this file at the next
     // start and loads DXVK 1.10 (1.9.2 if that crashed) there (gear menu → System → DXVK = 2 overrides it).
-    const bool old_arm = vendor == 0x13b5 && !device.empty() && VK_API_VERSION_MAJOR(version) <= 38 &&
+    const bool old_arm = vendor == 0x13b5 && !device.empty() && VK_API_VERSION_MAJOR(version) < 49 &&
                          id != VK_DRIVER_ID_MESA_PANVK;
     if (old_arm && access("dxvk19_failed", F_OK) != 0) {  // DXVK 1.9.2 crashed here before: auto stays on 2.x
         if (FILE* f = fopen("dxvk19_auto", "w")) {
