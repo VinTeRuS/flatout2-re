@@ -1,6 +1,8 @@
 // Live debug console (FO2RE_DBG=<prefix>): a thread reads commands from the FIFO <prefix>.cmd and appends the answers to
 // <prefix>.out, each answer closed by a line "<<done>>". tools/dbg.sh wraps this. It lets a running game be inspected
 // and driven (guest memory, the Lua call stack and tables, keys, clicks, screenshots) without restarting it or gdb.
+#include <algorithm>
+#include <vector>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -76,15 +78,24 @@ void Run(const std::string& line) {
     } else if (cmd == "key") {
         std::string name;
         in >> name;
-        SDL_Scancode sc = SDL_GetScancodeFromName(name.c_str());
-        if (sc == SDL_SCANCODE_UNKNOWN) {
+        // key NAME[+NAME...] [MS]: hold the keys together for MS; '_' stands for a space ("Left_Ctrl")
+        std::vector<SDL_Scancode> scs;
+        std::stringstream parts(name);
+        for (std::string part; std::getline(parts, part, '+');) {
+            for (char& ch : part) if (ch == '_') ch = ' ';
+            scs.push_back(SDL_GetScancodeFromName(part.c_str()));
+        }
+        if (std::find(scs.begin(), scs.end(), SDL_SCANCODE_UNKNOWN) != scs.end()) {
             fprintf(g_out, "unknown key '%s'\n", name.c_str());
         } else {
-            int ms = 150;  // key NAME [MS]: hold time
+            int ms = 150;  // hold time
             in >> ms;
-            InjectKey(sc, true);
-            std::this_thread::sleep_for(std::chrono::milliseconds(ms > 0 ? ms : 150));
-            InjectKey(sc, false);
+            // Released from another thread, so a screenshot can be taken while the keys are held.
+            for (SDL_Scancode sc : scs) InjectKey(sc, true);
+            std::thread([scs, ms] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms > 0 ? ms : 150));
+                for (SDL_Scancode sc : scs) InjectKey(sc, false);
+            }).detach();
             fprintf(g_out, "pressed %s\n", name.c_str());
         }
     } else if (cmd == "pad") {  // pad attach | pad detach | pad a AXIS VALUE | pad b BUTTON 0/1: a virtual SDL game controller

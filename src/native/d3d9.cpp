@@ -813,10 +813,10 @@ static void Fo2Widescreen(uint32_t w, uint32_t h) {
     WF32(0x903f00, g_ws_hud_scale);
     WF32(0x903f04, (480.0f * ar - 640.0f) / 2.0f);
     WF32(0x903f0c, g_ws_hud_scale);
-    // Camera FOV degrees -> radians (game.py 0x4d0f0c). The game's FOV is horizontal, so the real aspect alone cuts the
-    // view at the top and bottom; ThirteenAG's factor 4/pi * atan(aspect * 3/4) (x1.31 on 20:9) widens it back to what
-    // 4:3 shows vertically (hor+). It only looked stretched while the game had the aspect back at 4 / 3 (see above).
-    WF32(0x903f08, 0.017453292f * 4.0f / 3.14159265f * atanf(ar * 0.75f));
+    // Camera FOV degrees -> radians as in the game (game.py 0x4d0f0c). With the real aspect kept above the horizontal
+    // view is the game's own 4:3 one and nothing stretches. ThirteenAG's hor+ factor (x1.31 on 20:9) multiplied the
+    // nitro widening too: past 140 degrees, a fisheye.
+    WF32(0x903f08, 0.017453292f);
     Log("widescreen %ux%u: hud scale %.6f, fov factor %.6f", w, h, g_ws_hud_scale, RF32(0x903f08));
 }
 
