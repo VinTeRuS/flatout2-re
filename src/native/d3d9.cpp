@@ -793,8 +793,19 @@ bool WaitForWindow(int seconds);  // below, with the surface state
 // Widescreen (ThirteenAG's Flatout2.WidescreenFix): the HUD, the projection aspect and the FOV follow the back buffer
 // instead of 4:3. The recompiled code reads these floats in the unused tail of .data (tools/recomp/game.py).
 static float g_ws_hud_scale = 1.0f / 640.0f;
+static float g_ws_w = 0.0f, g_ws_h = 0.0f;
+// The game sets the projection aspect back to 4 / 3 itself (its setter 0x5aacf0) when a race loads: the race was then
+// drawn for 4:3 and stretched across the wide screen (cars too wide). Present puts the real aspect back every frame.
+static void Fo2KeepAspect() {
+    if (g_ws_w > 0.0f && (RF32(0x69be18) != g_ws_w || RF32(0x69be1c) != g_ws_h)) {
+        WF32(0x69be18, g_ws_w);
+        WF32(0x69be1c, g_ws_h);
+    }
+}
 static void Fo2Widescreen(uint32_t w, uint32_t h) {
     if (!w || !h) return;
+    g_ws_w = float(w);
+    g_ws_h = float(h);
     const float ar = float(w) / float(h);
     g_ws_hud_scale = 1.0f / (480.0f * ar);
     WF32(0x69be18, float(w));  // projection aspect, 4.0 / 3.0 in the image
@@ -802,16 +813,10 @@ static void Fo2Widescreen(uint32_t w, uint32_t h) {
     WF32(0x903f00, g_ws_hud_scale);
     WF32(0x903f04, (480.0f * ar - 640.0f) / 2.0f);
     WF32(0x903f0c, g_ws_hud_scale);
-    // Camera FOV degrees -> radians (game.py 0x4d0f0c). The projection above takes the real aspect, so the view widens
-    // with the screen (hor+). Up to 16:9 that is kept; wider screens (20:9 phones) looked too wide, so there the angle
-    // shrinks to show what 16:9 shows sideways (the factor for a typical 70 degree camera, x0.84 on 20:9).
-    // ThirteenAG's factor (x1.31 on 20:9) stretched cars toward the sides with a fisheye at nitro, x0.6 zoomed in.
-    float fov = 0.017453292f;
-    if (ar > 16.0f / 9.0f) {
-        const float nominal = 70.0f * 0.017453292f;
-        fov *= 2.0f * atanf(tanf(nominal / 2.0f) * (16.0f / 9.0f) / ar) / nominal;
-    }
-    WF32(0x903f08, fov);
+    // Camera FOV degrees -> radians (game.py 0x4d0f0c). The game's FOV is horizontal, so the real aspect alone cuts the
+    // view at the top and bottom; ThirteenAG's factor 4/pi * atan(aspect * 3/4) (x1.31 on 20:9) widens it back to what
+    // 4:3 shows vertically (hor+). It only looked stretched while the game had the aspect back at 4 / 3 (see above).
+    WF32(0x903f08, 0.017453292f * 4.0f / 3.14159265f * atanf(ar * 0.75f));
     Log("widescreen %ux%u: hud scale %.6f, fov factor %.6f", w, h, g_ws_hud_scale, RF32(0x903f08));
 }
 
@@ -1211,6 +1216,7 @@ void ApiLog(uint64_t frame);
 void GpuFrame(IDirect3DDevice9* dev, uint64_t frame);
 M(IDirect3DDevice9, Present) {
     ++g_present_count;
+    Fo2KeepAspect();
 #ifdef __ANDROID__
     // The game renders on its own thread, which is the busiest one: it belongs on the big cores and in the hint session.
     static thread_local bool joined = false;
