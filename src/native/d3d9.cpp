@@ -802,7 +802,10 @@ static void Fo2Widescreen(uint32_t w, uint32_t h) {
     WF32(0x903f00, g_ws_hud_scale);
     WF32(0x903f04, (480.0f * ar - 640.0f) / 2.0f);
     WF32(0x903f0c, g_ws_hud_scale);
-    WF32(0x903f08, 4.0f * 0.017453292f * std::atan(ar * 0.75f) / float(M_PI));
+    // Camera FOV degrees -> radians as in the game (game.py 0x4d0f0c): the projection already takes the real aspect
+    // above, which widens the view on wide screens by itself. ThirteenAG's extra factor (4/pi * atan(aspect * 3/4),
+    // x1.31 on 20:9) widened it a second time: cars and objects stretched toward the sides, a fisheye at nitro.
+    WF32(0x903f08, 0.017453292f);
     Log("widescreen %ux%u: hud scale %.6f, fov factor %.6f", w, h, g_ws_hud_scale, RF32(0x903f08));
 }
 

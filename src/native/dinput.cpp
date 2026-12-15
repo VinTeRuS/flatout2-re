@@ -161,7 +161,7 @@ Device MakePad(uint32_t slot) {
     return d;
 }
 
-// Pad 0 while the game's controller pad is unplugged: the keyboard's default keys (the touch controls on Android)
+// Pad 0 while it is the game's controller: the keyboard's default keys (the touch controls on Android)
 // move its axes and buttons, so the pad layout of PadDefaults still drives.
 double KeyAxis(uint32_t i) {
     switch (i) {
@@ -172,9 +172,9 @@ double KeyAxis(uint32_t i) {
     }
 }
 bool KeyButton(uint32_t i) {
-    // A nitro (Ctrl), B handbrake (Space), X look back (PgDn), Y reset (R), LB / RB gears (Z / A), Back camera (C),
-    // LS player list (L); Start stays Esc.
-    static const uint8_t kDiks[10] = {0x1d, 0x39, 0xd1, 0x13, 0x2c, 0x1e, 0x2e, 0, 0x26, 0};
+    // A nitro (Ctrl), B handbrake (Space), X look back (PgDn), Y reset (R), LB / RB gears (Z / A), LS player list (L).
+    // Not Back / camera: the game reads C itself in pad mode too, so it would switch twice. Start stays Esc.
+    static const uint8_t kDiks[10] = {0x1d, 0x39, 0xd1, 0x13, 0x2c, 0x1e, 0, 0, 0x26, 0};
     return i < 10 && kDiks[i] && DikDown(kDiks[i]);
 }
 
@@ -183,7 +183,8 @@ int32_t PadAxis(const Device& d, SDL_GameController* p, uint32_t i, bool keys = 
     static const SDL_GameControllerAxis kAxes[] = {SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY,
                                                    SDL_CONTROLLER_AXIS_TRIGGERLEFT, SDL_CONTROLLER_AXIS_RIGHTX,
                                                    SDL_CONTROLLER_AXIS_RIGHTY, SDL_CONTROLLER_AXIS_TRIGGERRIGHT};
-    double v = keys ? KeyAxis(i) : p ? SDL_GameControllerGetAxis(p, kAxes[i]) / 32767.0 : 0.0;  // -1..1, triggers 0..1
+    const double k = keys ? KeyAxis(i) : 0.0;  // a held key (touch button) wins over the pad
+    double v = k != 0.0 ? k : p ? SDL_GameControllerGetAxis(p, kAxes[i]) / 32767.0 : 0.0;  // -1..1, triggers 0..1
     v = std::max(-1.0, std::min(1.0, v));
     const double dz = std::min(d.deadzone, 9999u) / 10000.0;
     v = std::fabs(v) <= dz ? 0.0 : (v - std::copysign(dz, v)) / (1.0 - dz);
@@ -560,7 +561,10 @@ M(GetDeviceState) {
         PadKeys(pad);
         PadRumble(pad);
     }
-    const bool keys = d->kind == Kind::Pad && d->slot == 0 && !pad && g_pad_controller;
+    // While pad 0 is the game's controller the keyboard's keys (the touch buttons on Android) drive through it too:
+    // the pad may be unplugged, idle, or a phone's built-in device that SDL lists as a game controller (#6: touch gas
+    // did nothing on a Redmi 13C while the camera key worked).
+    const bool keys = d->kind == Kind::Pad && d->slot == 0 && g_pad_controller;
     for (size_t i = 0; i < d->objects.size(); ++i) {
         int32_t ofs = i < d->format_ofs.size() ? d->format_ofs[i] : int32_t(d->objects[i].ofs);
         if (ofs < 0) continue;
@@ -568,7 +572,7 @@ M(GetDeviceState) {
         if (d->kind == Kind::Pad) {
             if (o.type & kButton) {
                 const uint32_t n = o.ofs - kPadOfsButtons;
-                const bool down = (keys ? KeyButton(n) : PadButton(pad, n)) && !(d->slot == 0 && (g_pad_menu_held >> n & 1));
+                const bool down = ((keys && KeyButton(n)) || PadButton(pad, n)) && !(d->slot == 0 && (g_pad_menu_held >> n & 1));
                 if (uint32_t(ofs) < size) W8(out + uint32_t(ofs), down ? 0x80 : 0);
             } else if (uint32_t(ofs) + 4 <= size) {
                 W32(out + uint32_t(ofs), (o.type & kPov) ? PadPov(pad) : uint32_t(PadAxis(*d, pad, o.ofs / 4, keys)));
