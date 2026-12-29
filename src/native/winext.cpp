@@ -3,6 +3,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -871,39 +873,41 @@ F(gethostname) {
     PutString(Arg(c, 0), Arg(c, 1), buf);
     Return(c, 0, 2);
 }
-F(gethostbyname) {
-    if (NetTrace()) Log("net: gethostbyname(%s)", Str(Arg(c, 0)));
-    struct addrinfo hints = {}, *res = nullptr;
-    hints.ai_family = AF_INET;
-    uint32_t roomIp = RoomUp() ? vlan_self_ip() : 0;
-    char own[256] = "";
-    ::gethostname(own, sizeof(own));
-    if (roomIp && (!strcmp(Str(Arg(c, 0)), kRoomHost) || !strcmp(Str(Arg(c, 0)), own))) {
-        // own name while a room is up: the virtual address (the game drops 127.0.0.1)
-        static thread_local uint32_t rblock = 0;
-        if (!rblock) rblock = HeapAlloc(128);
-        uint32_t b = rblock;
-        W32(b, b + 32);
-        W32(b + 4, b + 24);
-        W16(b + 8, 2);
-        W16(b + 10, 4);
-        W32(b + 12, b + 16);
-        W32(b + 16, b + 28);
-        W32(b + 20, 0);
-        W32(b + 24, 0);
-        W32(b + 28, __builtin_bswap32(roomIp));
-        strcpy(Str(b + 32), kRoomHost);
-        Return(c, b, 1);
-        return;
+// Best non-loopback IPv4 of this device (host order), for real LAN when no room is up.
+// Android's hostname often resolves only to 127.0.0.1, which the game discards — without a usable
+// address, join requests advertise nothing and home Wi‑Fi multiplayer fails. FO2RE_LAN_IP=a.b.c.d overrides.
+static uint32_t LocalLanIp() {
+    if (const char* e = getenv("FO2RE_LAN_IP")) {
+        in_addr a{};
+        if (inet_pton(AF_INET, e, &a) == 1) return ntohl(a.s_addr);
     }
-    if (getaddrinfo(Str(Arg(c, 0)), nullptr, &hints, &res) != 0 || !res) {
-        t_wsa_error = 11001;  // WSAHOST_NOT_FOUND
-        Return(c, 0, 1);
-        return;
+    struct ifaddrs* ifa = nullptr;
+    if (getifaddrs(&ifa) != 0) return 0;
+    uint32_t best = 0;
+    int bestScore = -1;
+    for (struct ifaddrs* p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET || !p->ifa_name) continue;
+        if (!(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK)) continue;
+        uint32_t ip = ntohl(reinterpret_cast<sockaddr_in*>(p->ifa_addr)->sin_addr.s_addr);
+        if ((ip >> 24) == 127 || ip == 0 || ip == 0xffffffffu) continue;
+        const char* n = p->ifa_name;
+        bool named = !strncmp(n, "wlan", 4) || !strncmp(n, "wl", 2) || !strncmp(n, "eth", 3) ||
+                     !strncmp(n, "en", 2) || !strcmp(n, "ap0");
+        bool priv = (ip >> 24) == 10 || ((ip >> 24) == 192 && ((ip >> 16) & 0xff) == 168) ||
+                    ((ip >> 24) == 172 && ((ip >> 16) & 0xff) >= 16 && ((ip >> 16) & 0xff) <= 31);
+        int score = (named ? 4 : 0) + (priv ? 2 : 0);
+        if (score > bestScore) {
+            bestScore = score;
+            best = ip;
+        }
     }
+    freeifaddrs(ifa);
+    return best;
+}
+// hostent with a single IPv4 (ip is host order); name copied into the block.
+static uint32_t HostentIpv4(uint32_t ip, const char* name) {
     static thread_local uint32_t block = 0;
     if (!block) block = HeapAlloc(128);
-    // hostent: name, aliases, addrtype(2), length(2), addr_list; then the list, the address, the name.
     uint32_t b = block;
     W32(b, b + 32);
     W32(b + 4, b + 24);
@@ -913,11 +917,50 @@ F(gethostbyname) {
     W32(b + 16, b + 28);
     W32(b + 20, 0);
     W32(b + 24, 0);
-    W32(b + 28, reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr.s_addr);
-    strncpy(Str(b + 32), Str(Arg(c, 0)), 90);
+    W32(b + 28, __builtin_bswap32(ip));
+    strncpy(Str(b + 32), name, 90);
     Str(b + 32)[90] = 0;
+    return b;
+}
+F(gethostbyname) {
+    if (NetTrace()) Log("net: gethostbyname(%s)", Str(Arg(c, 0)));
+    struct addrinfo hints = {}, *res = nullptr;
+    hints.ai_family = AF_INET;
+    const char* name = Str(Arg(c, 0));
+    char own[256] = "";
+    ::gethostname(own, sizeof(own));
+    bool self = !strcmp(name, own) || !strcmp(name, kRoomHost) || !strcmp(name, "localhost");
+    if (self) {
+        if (uint32_t roomIp = RoomUp() ? vlan_self_ip() : 0) {
+            // own name while a room is up: the virtual address (the game drops 127.0.0.1)
+            Return(c, HostentIpv4(roomIp, kRoomHost), 1);
+            return;
+        }
+        if (uint32_t lanIp = LocalLanIp()) {
+            // real LAN: advertise the Wi‑Fi (or other) address instead of loopback
+            if (NetTrace()) {
+                Log("net: gethostbyname(%s) -> local %u.%u.%u.%u", name, (lanIp >> 24) & 255, (lanIp >> 16) & 255,
+                    (lanIp >> 8) & 255, lanIp & 255);
+            }
+            Return(c, HostentIpv4(lanIp, name), 1);
+            return;
+        }
+    }
+    if (getaddrinfo(name, nullptr, &hints, &res) != 0 || !res) {
+        t_wsa_error = 11001;  // WSAHOST_NOT_FOUND
+        Return(c, 0, 1);
+        return;
+    }
+    uint32_t net = reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr.s_addr;
     freeaddrinfo(res);
-    Return(c, b, 1);
+    // Hostname resolved only to loopback: still prefer a real interface IP for self lookups.
+    if (self && (net == htonl(INADDR_LOOPBACK) || net == 0)) {
+        if (uint32_t lanIp = LocalLanIp()) {
+            Return(c, HostentIpv4(lanIp, name), 1);
+            return;
+        }
+    }
+    Return(c, HostentIpv4(ntohl(net), name), 1);
 }
 F(inet_addr) {
     in_addr_t a = ::inet_addr(Str(Arg(c, 0)));
