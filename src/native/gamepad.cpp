@@ -6,6 +6,7 @@
 #include <mutex>
 
 #include "guest.h"
+#include "gamepad_rumble.h"
 
 namespace native {
 
@@ -15,13 +16,16 @@ constexpr uint32_t kNotConnected = 1167;  // ERROR_DEVICE_NOT_CONNECTED
 
 std::mutex g_mutex;
 SDL_GameController* g_pads[4] = {};
+GamepadRumble g_rumble[4];
 uint32_t g_packet = 0;
 
 // Fills free slots with controllers that are not assigned yet and drops detached ones.
 SDL_GameController* Pad(uint32_t index) {
     if (index >= 4) return nullptr;
-    for (auto*& p : g_pads) {
+    for (unsigned i = 0; i < 4; ++i) {
+        auto*& p = g_pads[i];
         if (p && !SDL_GameControllerGetAttached(p)) {
+            g_rumble[i].Close();
             SDL_GameControllerClose(p);
             p = nullptr;
         }
@@ -94,7 +98,7 @@ void x_XInputSetState(Ctx* c) {
         Return(c, kNotConnected, 2);
         return;
     }
-    SDL_GameControllerRumble(p, R16(Arg(c, 1)), R16(Arg(c, 1) + 2), 1000);
+    g_rumble[Arg(c, 0)].Play(p, R16(Arg(c, 1)), R16(Arg(c, 1) + 2), 1000);
     Return(c, 0, 2);
 }
 
@@ -128,6 +132,11 @@ const ImportDef kXInput[] = {
 ImportRegistrar g_xinput(kXInput);
 
 }  // namespace
+
+void RumblePlayerOne(SDL_GameController* pad, uint16_t low, uint16_t high, uint32_t ms) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (pad && pad == g_pads[0]) g_rumble[0].Play(pad, low, high, ms);
+}
 
 // The pad in XInput slot `index` (DirectInput joysticks use the same slots), nullptr when none is attached.
 SDL_GameController* GamepadSlot(uint32_t index) {
