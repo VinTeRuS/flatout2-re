@@ -12,6 +12,8 @@ SDK=${ANDROID_HOME:-$HOME/Android/Sdk}
 BUILD_TOOLS=${BUILD_TOOLS:-$SDK/build-tools/36.0.0}
 PLATFORM_JAR=${PLATFORM_JAR:-$SDK/platforms/android-35/android.jar}
 DEPS_ROOT=${DEPS_ROOT:-$HOME/flatout2-re-data/android-deps}
+# Optional SDL build, e.g. the low-latency AAudio patch documented in README.md.
+SDL_LIB_ROOT=${SDL_LIB_ROOT:-$DEPS_ROOT}
 TURNIP_ROOT=${TURNIP_ROOT:-$HOME/flatout2-re-data/android-turnip}
 SDL_SRC=${SDL_SRC:-$HOME/proto-re-data/android-deps-src/SDL2}
 KEYSTORE=${KEYSTORE:-$HOME/.android/debug.keystore}
@@ -35,7 +37,8 @@ javac --release 11 -encoding UTF-8 -nowarn -cp "$PLATFORM_JAR" -d "$OUT/classes"
 cp "$OUT/dex/classes.dex" "$OUT/pkg/"
 for abi in "${ABIS[@]}"; do
     mkdir -p "$OUT/pkg/lib/$abi"
-    cp "${LIBMAIN_DIR:-$ROOT/build/android/$abi}/libmain.so" "$DEPS_ROOT/$abi"/lib/lib{SDL2,dxvk_d3d9}.so "$OUT/pkg/lib/$abi/"
+    cp "${LIBMAIN_DIR:-$ROOT/build/android/$abi}/libmain.so" "$SDL_LIB_ROOT/$abi/lib/libSDL2.so" \
+        "$DEPS_ROOT/$abi/lib/libdxvk_d3d9.so" "$OUT/pkg/lib/$abi/"
     # arm64: libmain.so targets ARMv8.2 + RCpc; the ARMv8.0 build for older cores (make ... ARM_ARCH=armv8-a
     # OUT=../../build/android/arm64-v8a-v80) ships next to it, GameActivity picks one at run time.
     # The Turnip probe program (an executable, named like a library so the installer extracts it with the rest).

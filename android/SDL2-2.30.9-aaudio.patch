@@ -1,0 +1,242 @@
+diff --git a/src/audio/aaudio/SDL_aaudio.c b/src/audio/aaudio/SDL_aaudio.c
+index 38d9616..a122e28 100644
+--- a/src/audio/aaudio/SDL_aaudio.c
++++ b/src/audio/aaudio/SDL_aaudio.c
+@@ -23,6 +23,7 @@
+ #ifdef SDL_AUDIO_DRIVER_AAUDIO
+
+ #include "SDL_audio.h"
++#include "SDL_timer.h"
+ #include "SDL_loadso.h"
+ #include "../SDL_audio_c.h"
+ #include "../../core/android/SDL_android.h"
+@@ -62,9 +63,71 @@ static int aaudio_LoadFunctions(AAUDIO_Data *data)
+     return 0;
+ }
+
++/* FlatOut 2 Android port: keep mixing and waiting off AAudio's real-time thread.
++ * The queue is measured in bytes. Publish each copy only after it is complete. */
++static aaudio_data_callback_result_t PlaybackCallback(AAudioStream *stream, void *opaque, void *out, int32_t frames)
++{
++    struct SDL_PrivateAudioData *a = opaque;
++    const int wanted = frames * a->frame_size;
++    const int available = SDL_AtomicGet(&a->queued);
++    const int bytes = SDL_min(wanted, available);
++    const int first = SDL_min(bytes, a->capacity - a->read_pos);
++
++    SDL_memcpy(out, a->queue + a->read_pos, first);
++    if (bytes > first) {
++        SDL_memcpy((Uint8 *)out + first, a->queue, bytes - first);
++    }
++    if (bytes < wanted) {
++        SDL_memset((Uint8 *)out + bytes, 0, wanted - bytes);
++    }
++    a->read_pos = (a->read_pos + bytes) % a->capacity;
++    SDL_AtomicAdd(&a->queued, -bytes);
++    return AAUDIO_CALLBACK_RESULT_CONTINUE;
++}
++
++static void ConfigurePlayback(struct SDL_PrivateAudioData *a, SDL_bool capture)
++{
++    /* The builder is shared, so clear the output callback for capture. */
++    ctx.AAudioStreamBuilder_setDataCallback(ctx.builder, capture ? NULL : PlaybackCallback, a);
++    ctx.AAudioStreamBuilder_setPerformanceMode(ctx.builder, capture ? AAUDIO_PERFORMANCE_MODE_NONE : AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
++    if (!capture) {
++        /* setUsage was introduced in API 28. Keep API 26 and 27 working. */
++        void (*set_usage)(AAudioStreamBuilder *, int32_t) = SDL_LoadFunction(ctx.handle, "AAudioStreamBuilder_setUsage");
++        if (set_usage) {
++            set_usage(ctx.builder, AAUDIO_USAGE_GAME);
++        } else {
++            SDL_ClearError();
++        }
++        SDL_AtomicSet(&a->disconnected, 0);
++    }
++}
++
++static int PreparePlayback(struct SDL_PrivateAudioData *a)
++{
++    const int burst = ctx.AAudioStream_getFramesPerBurst(a->stream);
++    /* Keep two bursts on the fast path, one for large legacy bursts.
++     * Reserve space for one additional complete SDL mix block. */
++    if (burst > 0) {
++        ctx.AAudioStream_setBufferSizeInFrames(a->stream, burst > 1024 ? burst : burst * 2);
++    }
++    a->limit = SDL_min(8192, SDL_max(768, burst + 256)) * a->frame_size;
++    a->capacity = a->limit + a->mixlen;
++    SDL_free(a->queue);
++    a->queue = SDL_malloc(a->capacity);
++    if (!a->queue) {
++        return SDL_OutOfMemory();
++    }
++    a->read_pos = a->write_pos = 0;
++    SDL_AtomicSet(&a->queued, 0);
++    SDL_Log("AAudio: mode=%d burst=%d buffer=%d", ctx.AAudioStream_getPerformanceMode(a->stream),
++            burst, ctx.AAudioStream_getBufferSizeInFrames(a->stream));
++    return 0;
++}
++
+ void aaudio_errorCallback(AAudioStream *stream, void *userData, aaudio_result_t error);
+ void aaudio_errorCallback(AAudioStream *stream, void *userData, aaudio_result_t error)
+ {
++    SDL_AtomicSet(&((struct SDL_PrivateAudioData *)userData)->disconnected, 1);
+     LOGI("SDL aaudio_errorCallback: %d - %s", error, ctx.AAudio_convertResultToText(error));
+ }
+
+@@ -116,6 +179,7 @@ static int aaudio_OpenDevice(_THIS, const char *devname)
+     }
+
+     ctx.AAudioStreamBuilder_setErrorCallback(ctx.builder, aaudio_errorCallback, private);
++    ConfigurePlayback(private, iscapture);
+
+     LOGI("AAudio Try to open %u hz %u bit chan %u %s samples %u",
+          this->spec.freq, SDL_AUDIO_BITSIZE(this->spec.format),
+@@ -156,6 +220,11 @@ static int aaudio_OpenDevice(_THIS, const char *devname)
+
+     private->frame_size = this->spec.channels * (SDL_AUDIO_BITSIZE(this->spec.format) / 8);
+
++    if (!iscapture && PreparePlayback(private) < 0) {
++        ctx.AAudioStream_close(private->stream);
++        private->stream = NULL;
++        return -1;
++    }
+     res = ctx.AAudioStream_requestStart(private->stream);
+     if (res != AAUDIO_OK) {
+         LOGI("SDL Failed AAudioStream_requestStart %d iscapture:%d", res, iscapture);
+@@ -196,6 +265,7 @@ static void aaudio_CloseDevice(_THIS)
+         audioDevice = NULL;
+     }
+
++    SDL_free(this->hidden->queue);
+     SDL_free(this->hidden->mixbuf);
+     SDL_free(this->hidden);
+ }
+@@ -238,6 +308,7 @@ static int RebuildAAudioStream(SDL_AudioDevice *device)
+     }
+
+     ctx.AAudioStreamBuilder_setErrorCallback(ctx.builder, aaudio_errorCallback, hidden);
++    ConfigurePlayback(hidden, iscapture);
+
+     LOGI("AAudio Try to reopen %u hz %u bit chan %u %s samples %u",
+          device->spec.freq, SDL_AUDIO_BITSIZE(device->spec.format),
+@@ -269,6 +340,11 @@ static int RebuildAAudioStream(SDL_AudioDevice *device)
+         }
+     }
+
++    if (!iscapture && PreparePlayback(hidden) < 0) {
++        ctx.AAudioStream_close(hidden->stream);
++        hidden->stream = NULL;
++        return -1;
++    }
+     res = ctx.AAudioStream_requestStart(hidden->stream);
+     if (res != AAUDIO_OK) {
+         LOGI("SDL Failed AAudioStream_requestStart %d iscapture:%d", res, iscapture);
+@@ -298,30 +374,30 @@ static int RecoverAAudioDevice(SDL_AudioDevice *device)
+
+ static void aaudio_PlayDevice(_THIS)
+ {
+-    struct SDL_PrivateAudioData *private = this->hidden;
+-    aaudio_result_t res;
+-    int64_t timeoutNanoseconds = 1 * 1000 * 1000; /* 8 ms */
+-    res = ctx.AAudioStream_write(private->stream, private->mixbuf, private->mixlen / private->frame_size, timeoutNanoseconds);
+-    if (res < 0) {
+-        LOGI("%s : %s", __func__, ctx.AAudio_convertResultToText(res));
+-        if (RecoverAAudioDevice(this) < 0) {
+-            return;  /* oh well, we went down hard. */
++    struct SDL_PrivateAudioData *a = this->hidden;
++    const Uint32 start = SDL_GetTicks();
++    int first;
++
++    if (SDL_AtomicGet(&a->disconnected)) {
++        if (!a->stream || RecoverAAudioDevice(this) < 0) {
++            SDL_OpenedAudioDeviceDisconnected(this);
+         }
+-    } else {
+-        LOGI("SDL AAudio play: %d frames, wanted:%d frames", (int)res, private->mixlen / private->frame_size);
++        return;
+     }
+-
+-#if 0
+-    /* Log under-run count */
+-    {
+-        static int prev = 0;
+-        int32_t cnt = ctx.AAudioStream_getXRunCount(private->stream);
+-        if (cnt != prev) {
+-            SDL_Log("AAudio underrun: %d - total: %d", cnt - prev, cnt);
+-            prev = cnt;
++    /* Bound the wait in case Android pauses or disconnects the stream. */
++    while (SDL_AtomicGet(&a->queued) > a->limit) {
++        if (SDL_GetTicks() - start > 120 || SDL_AtomicGet(&a->disconnected)) {
++            return;
+         }
++        SDL_Delay(1);
+     }
+-#endif
++    first = SDL_min(a->mixlen, a->capacity - a->write_pos);
++    SDL_memcpy(a->queue + a->write_pos, a->mixbuf, first);
++    if (a->mixlen > first) {
++        SDL_memcpy(a->queue, a->mixbuf + first, a->mixlen - first);
++    }
++    a->write_pos = (a->write_pos + a->mixlen) % a->capacity;
++    SDL_AtomicAdd(&a->queued, a->mixlen);
+ }
+
+ static int aaudio_CaptureFromDevice(_THIS, void *buffer, int buflen)
+diff --git a/src/audio/aaudio/SDL_aaudio.h b/src/audio/aaudio/SDL_aaudio.h
+index d61d1b0..3b88908 100644
+--- a/src/audio/aaudio/SDL_aaudio.h
++++ b/src/audio/aaudio/SDL_aaudio.h
+@@ -39,6 +39,11 @@ struct SDL_PrivateAudioData
+     int mixlen;
+     int frame_size;
+     int devid;
++
++    /* FO2 playback queue. Only the producer writes write_pos, only AAudio writes read_pos. */
++    Uint8 *queue;
++    int capacity, limit, read_pos, write_pos;
++    SDL_atomic_t queued, disconnected;
+ };
+
+ void aaudio_ResumeDevices(void);
+diff --git a/src/audio/aaudio/SDL_aaudiofuncs.h b/src/audio/aaudio/SDL_aaudiofuncs.h
+index 0aa8139..f511cd9 100644
+--- a/src/audio/aaudio/SDL_aaudiofuncs.h
++++ b/src/audio/aaudio/SDL_aaudiofuncs.h
+@@ -32,14 +32,14 @@ SDL_PROC(void, AAudioStreamBuilder_setFormat, (AAudioStreamBuilder * builder, aa
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setSharingMode, (AAudioStreamBuilder * builder, aaudio_sharing_mode_t sharingMode))
+ SDL_PROC(void, AAudioStreamBuilder_setDirection, (AAudioStreamBuilder * builder, aaudio_direction_t direction))
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setBufferCapacityInFrames, (AAudioStreamBuilder * builder, int32_t numFrames))
+-SDL_PROC_UNUSED(void, AAudioStreamBuilder_setPerformanceMode, (AAudioStreamBuilder * builder, aaudio_performance_mode_t mode))
++SDL_PROC(void, AAudioStreamBuilder_setPerformanceMode, (AAudioStreamBuilder * builder, aaudio_performance_mode_t mode))
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setUsage, (AAudioStreamBuilder * builder, aaudio_usage_t usage))                                         /* API 28 */
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setContentType, (AAudioStreamBuilder * builder, aaudio_content_type_t contentType))                      /* API 28 */
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setInputPreset, (AAudioStreamBuilder * builder, aaudio_input_preset_t inputPreset))                      /* API 28 */
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setAllowedCapturePolicy, (AAudioStreamBuilder * builder, aaudio_allowed_capture_policy_t capturePolicy)) /* API 29 */
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setSessionId, (AAudioStreamBuilder * builder, aaudio_session_id_t sessionId))                            /* API 28 */
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setPrivacySensitive, (AAudioStreamBuilder * builder, bool privacySensitive))                             /* API 30 */
+-SDL_PROC_UNUSED(void, AAudioStreamBuilder_setDataCallback, (AAudioStreamBuilder * builder, AAudioStream_dataCallback callback, void *userData))
++SDL_PROC(void, AAudioStreamBuilder_setDataCallback, (AAudioStreamBuilder * builder, AAudioStream_dataCallback callback, void *userData))
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setFramesPerDataCallback, (AAudioStreamBuilder * builder, int32_t numFrames))
+ SDL_PROC(void, AAudioStreamBuilder_setErrorCallback, (AAudioStreamBuilder * builder, AAudioStream_errorCallback callback, void *userData))
+ SDL_PROC(aaudio_result_t, AAudioStreamBuilder_openStream, (AAudioStreamBuilder * builder, AAudioStream **stream))
+@@ -54,9 +54,9 @@ SDL_PROC(aaudio_stream_state_t, AAudioStream_getState, (AAudioStream * stream))
+ SDL_PROC_UNUSED(aaudio_result_t, AAudioStream_waitForStateChange, (AAudioStream * stream, aaudio_stream_state_t inputState, aaudio_stream_state_t *nextState, int64_t timeoutNanoseconds))
+ SDL_PROC(aaudio_result_t, AAudioStream_read, (AAudioStream * stream, void *buffer, int32_t numFrames, int64_t timeoutNanoseconds))
+ SDL_PROC(aaudio_result_t, AAudioStream_write, (AAudioStream * stream, const void *buffer, int32_t numFrames, int64_t timeoutNanoseconds))
+-SDL_PROC_UNUSED(aaudio_result_t, AAudioStream_setBufferSizeInFrames, (AAudioStream * stream, int32_t numFrames))
+-SDL_PROC_UNUSED(int32_t, AAudioStream_getBufferSizeInFrames, (AAudioStream * stream))
+-SDL_PROC_UNUSED(int32_t, AAudioStream_getFramesPerBurst, (AAudioStream * stream))
++SDL_PROC(aaudio_result_t, AAudioStream_setBufferSizeInFrames, (AAudioStream * stream, int32_t numFrames))
++SDL_PROC(int32_t, AAudioStream_getBufferSizeInFrames, (AAudioStream * stream))
++SDL_PROC(int32_t, AAudioStream_getFramesPerBurst, (AAudioStream * stream))
+ SDL_PROC_UNUSED(int32_t, AAudioStream_getBufferCapacityInFrames, (AAudioStream * stream))
+ SDL_PROC_UNUSED(int32_t, AAudioStream_getFramesPerDataCallback, (AAudioStream * stream))
+ SDL_PROC(int32_t, AAudioStream_getXRunCount, (AAudioStream * stream))
+@@ -66,7 +66,7 @@ SDL_PROC_UNUSED(int32_t, AAudioStream_getSamplesPerFrame, (AAudioStream * stream
+ SDL_PROC_UNUSED(int32_t, AAudioStream_getDeviceId, (AAudioStream * stream))
+ SDL_PROC(aaudio_format_t, AAudioStream_getFormat, (AAudioStream * stream))
+ SDL_PROC_UNUSED(aaudio_sharing_mode_t, AAudioStream_getSharingMode, (AAudioStream * stream))
+-SDL_PROC_UNUSED(aaudio_performance_mode_t, AAudioStream_getPerformanceMode, (AAudioStream * stream))
++SDL_PROC(aaudio_performance_mode_t, AAudioStream_getPerformanceMode, (AAudioStream * stream))
+ SDL_PROC_UNUSED(aaudio_direction_t, AAudioStream_getDirection, (AAudioStream * stream))
+ SDL_PROC_UNUSED(int64_t, AAudioStream_getFramesWritten, (AAudioStream * stream))
+ SDL_PROC_UNUSED(int64_t, AAudioStream_getFramesRead, (AAudioStream * stream))
