@@ -29,6 +29,7 @@ std::vector<uint8_t> KeyboardDiks();  // input.cpp
 bool DikDown(uint8_t dik);
 void TakeMouseMotion(int32_t* dx, int32_t* dy, int32_t* dz);
 SDL_GameController* GamepadSlot(uint32_t index);
+void RumblePlayerOne(SDL_GameController* pad, uint16_t low, uint16_t high, uint32_t ms);
 bool GameUiActive();                                   // d3d9.cpp
 void InjectKey(SDL_Scancode sc, bool down);            // input.cpp
 uint32_t MouseButtonMask();
@@ -708,7 +709,7 @@ void PadRumble(SDL_GameController* p) {
     double level = std::max(periodic, jolt);
     if (level < 0.08) level = 0;
     if (std::fabs(level - sent) < 0.03 && now - sent_at < 80) return;
-    SDL_GameControllerRumble(p, uint16_t(level * 0xffff), uint16_t(level * 0xc000), 120);
+    RumblePlayerOne(p, uint16_t(level * 0xffff), uint16_t(level * 0xc000), 120);
     sent = level;
     sent_at = now;
 }
