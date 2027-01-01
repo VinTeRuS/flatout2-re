@@ -137,6 +137,7 @@ public class GameActivity extends SDLActivity {
         RoomLink.initLang(this);  // before any controls text is built
         // The native side loads the bundled Vulkan driver (Turnip, on Adreno) from the extracted libraries.
         try {
+            Os.setenv("SDL_TV_REMOTE_AS_JOYSTICK", "0", true);
             Os.setenv("FO2RE_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir, true);
             Os.setenv("FO2RE_CREDIT", SetupActivity.CREDIT, true);
             java.io.File files = getExternalFilesDir(null);
