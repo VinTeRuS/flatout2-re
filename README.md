@@ -58,6 +58,37 @@ Needs `python3` with `capstone` and `pefile`, `gcc`, SDL2, and a native DXVK bui
 `d3dx9_30.dll` (Microsoft's, for `D3DXCreateEffect`) is expected in `~/flatout2-re-data/extra/` (setting `extra_dir`
 or `FO2RE_EXTRA_DIR` changes it). On Android: `make -C src/native PLATFORM=android` gives `libmain.so`.
 
+### Android low-latency audio (optional)
+
+On some devices Android rejects the fast output path for synchronous AAudio writes. The
+[SDL 2.30.9 patch](android/SDL2-2.30.9-aaudio.patch) uses a data callback and a bounded queue
+between the SDL mixer and AAudio. It requests low-latency game playback on open and after
+route changes. Bluetooth headsets can still add substantial latency.
+
+From the project root, with Ninja, CMake, `NDK` pointing to the Android NDK and `SDL_SRC`
+pointing to a clean SDL2 checkout at `release-2.30.9`, build a separate SDL library.
+The usual Android dependencies and `libmain.so` are still required.
+
+```sh
+export SDL_SRC
+git -C "$SDL_SRC" apply --check "$PWD/android/SDL2-2.30.9-aaudio.patch"
+git -C "$SDL_SRC" apply "$PWD/android/SDL2-2.30.9-aaudio.patch"
+abi=arm64-v8a
+out="$PWD/build/sdl-aaudio/$abi"
+cmake -S "$SDL_SRC" -B "$out" -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release \
+    -DSDL_STATIC=OFF -DSDL_TEST=OFF -DSDL_SHARED=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+cmake --build "$out" --target SDL2
+mkdir -p "$out/lib"
+cp "$out/libSDL2.so" "$out/lib/"
+SDL_LIB_ROOT="$PWD/build/sdl-aaudio" android/build-apk.sh "$abi"
+```
+
+Apply the patch once per SDL checkout. Omit `SDL_LIB_ROOT` to package the usual prebuilt SDL.
+Check `adb logcat` for `AAudio: mode=` and compare the active track in
+`adb shell dumpsys media.audio_flinger` on the same output device before and after.
+
 ## Run
 
     build/native/fo2-native "<folder with FlatOut2.exe>"
