@@ -189,12 +189,12 @@ public class TouchControls extends View implements SensorEventListener, InputMan
 
     // Order matters: the S_* indices below name the ones the controls read.
     private final Setting[] settings = {
-        new Setting(RoomLink.tr("Resolution", "Разрешение"), "render_height", new String[] {"540p", "720p", "900p", "1080p"},
-                new int[] {540, 720, 900, 1080}, true),
+        new Setting(RoomLink.tr("Resolution", "Разрешение"), "render_height", new String[] {"540p", "720p", "900p", "1080p", "1440p", "1600p", "1800p", RoomLink.tr("Native", "Родное")},
+                new int[] {540, 720, 900, 1080, 1440, 1600, 1800, 0}, true),
         new Setting(RoomLink.tr("Textures", "Текстуры"), "texture_skip_mips", new String[] {RoomLink.tr("Full", "Полные"),
                 RoomLink.tr("Medium", "Средние"), RoomLink.tr("Low", "Низкие")}, new int[] {0, 1, 2}, true),
-        new Setting(RoomLink.tr("FPS limit", "Лимит FPS"), "fps_limit", new String[] {RoomLink.tr("None", "Нет"), "30", "45", "60"},
-                new int[] {0, 30, 45, 60}, true),
+        new Setting(RoomLink.tr("FPS limit", "Лимит FPS"), "fps_limit", new String[] {RoomLink.tr("None", "Нет"), "30", "45", "60", "90", "100", "120", "144"},
+                new int[] {0, 30, 45, 60, 90, 100, 120, 144}, true),
         new Setting(RoomLink.tr("Battery saver", "Экономия батареи"), "battery_saver", new String[] {RoomLink.tr("Off", "Выкл"), RoomLink.tr("On", "Вкл")}, new int[] {0, 1}, true),
         new Setting(RoomLink.tr("Screen", "Экран"), "render_max_aspect", new String[] {RoomLink.tr("Full", "Весь"), "16:9"},
                 new int[] {0, 1}, true),
@@ -212,16 +212,23 @@ public class TouchControls extends View implements SensorEventListener, InputMan
         new Setting(RoomLink.tr("Renderer", "Рендер"), "dxvk_version", new String[] {RoomLink.tr("Auto", "Авто"),
                 RoomLink.tr("For older GPUs", "Для старых GPU"), RoomLink.tr("Standard", "Стандартный")},
                 new int[] {0, 19, 2}, true),
+        new Setting(RoomLink.tr("MSAA (test)", "MSAA (тест)"), "hd_msaa",
+                new String[] {RoomLink.tr("Off", "Выкл"), "2×", "4×"}, new int[] {0, 2, 4}, true),
+        new Setting(RoomLink.tr("Anisotropy", "Анизотропия"), "hd_af",
+                new String[] {RoomLink.tr("Game", "Игра"), "4×", "8×", "16×"}, new int[] {0, 4, 8, 16}, true),
+        new Setting(RoomLink.tr("Mip bias (DXVK 2)", "LOD (DXVK 2)"), "hd_bias",
+                new String[] {"0", "-0.25", "-0.5", "-0.75"}, new int[] {0, -25, -50, -75}, true),
     };
+    private static final int S_MSAA = 13, S_AF = 14, S_BIAS = 15;
     // The panel's tabs (as in the other ports) and the settings (indices above) each shows, in order.
     private static final String[][] TAB_NAMES = {{"Graphics", "Графика"}, {"Controls", "Управление"},
             {"Interface", "Интерфейс"}, {"System", "Система"}};
-    private static final int[][] TABS = {{0, 1, 4, 2, 3}, {6, 9}, {11, 10, 7, 8}, {12, 5}};
+    private static final int[][] TABS = {{0, 4, 2, 3, 1, S_MSAA, S_AF, S_BIAS}, {6, 9}, {11, 10, 7, 8}, {12, 5}};
     private int panelTab = 0;
     private final RectF[] tabRects = new RectF[TABS.length];
     private static final int S_FILL = 4, S_TILT = 6, S_OPACITY = 7, S_SCALE = 8, S_VIBRATE = 9, S_FPS = 10, S_LANG = 11;
     // -1: from the phone's language (ui_lang)
-    private static final int[] DEFAULTS = {1, 2, 0, 0, 0, 1, 0, 3, 1, 1, 0, -1, 0};
+    private static final int[] DEFAULTS = {1, 2, 0, 0, 0, 1, 0, 3, 1, 1, 0, -1, 0, 0, 0, 0};
     private boolean panelOpen = false, restartNeeded = false;
     private final RectF logsRect = new RectF();  // "Send logs" in the settings panel header
     private final RectF panel = new RectF(), restartRect = new RectF(), closeRect = new RectF(),
@@ -727,18 +734,28 @@ public class TouchControls extends View implements SensorEventListener, InputMan
         if (dir == null) return;
         File ini = new File(dir, "fo2re.ini");
         StringBuilder out = new StringBuilder();
+        String baseConfig = "";
         try {
             if (ini.exists()) {
                 for (String line : new String(Files.readAllBytes(ini.toPath()), StandardCharsets.UTF_8).split("\n")) {
                     String k = line.split("=", 2)[0].trim();
+                    if (k.equalsIgnoreCase("dxvk_config")) {
+                        if (line.endsWith(" # FO2-HD")) continue;
+                        baseConfig = line.substring(line.indexOf('=') + 1).split("[#;]", -1)[0].trim();
+                    }
                     boolean ours = false;
                     for (Setting s : settings) ours |= s.engine && s.key.equals(k);
                     if (!ours && !line.trim().isEmpty()) out.append(line).append('\n');
                 }
             }
             for (Setting s : settings) {
-                if (s.engine) out.append(s.key).append(" = ").append(s.value()).append('\n');
+                if (s.engine && !s.key.startsWith("hd_"))
+                    out.append(s.key).append(" = ").append(s.value()).append('\n');
             }
+            // The engine uses the last dxvk_config entry. Keep the original line intact
+            // so returning all three overrides to default restores the user's config.
+            out.append(HdOptions.line(baseConfig, settings[S_MSAA].value(),
+                    settings[S_AF].value(), settings[S_BIAS].value()));
             try (FileWriter w = new FileWriter(ini)) {
                 w.write(out.toString());
             }
@@ -963,7 +980,7 @@ public class TouchControls extends View implements SensorEventListener, InputMan
             leftArrows.add(new RectF());
             rightArrows.add(new RectF());
         }
-        text.setTextSize(Math.min(15 * density, rowH * 0.42f));
+        float rowTextSize = Math.min(15 * density, rowH * 0.42f);
         for (int k = 0; k < shown.length; k++) {
             int i = shown[k];
             Setting s = settings[i];
@@ -971,7 +988,13 @@ public class TouchControls extends View implements SensorEventListener, InputMan
             float y = top + rowH * (k % rows) + rowH / 2;
             text.setTextAlign(Paint.Align.LEFT);
             text.setColor(0xfff0e4c8);
-            c.drawText(s.label + (s.engine && !s.key.equals("fps_limit") ? " *" : ""), colLeft, y + 5 * density, text);
+            String label = s.label + (s.engine && !s.key.equals("fps_limit") ? " *" : "");
+            text.setTextSize(rowTextSize);
+            float available = colW - 126 * density;
+            if (available > 0 && text.measureText(label) > available)
+                text.setTextSize(rowTextSize * available / text.measureText(label));
+            c.drawText(label, colLeft, y + 5 * density, text);
+            text.setTextSize(rowTextSize);
             float vx = colRight - 62 * density;
             RectF l = new RectF(vx - 64 * density, y - rowH / 2, vx - 32 * density, y + rowH / 2);
             RectF r = new RectF(vx + 32 * density, y - rowH / 2, vx + 64 * density, y + rowH / 2);
